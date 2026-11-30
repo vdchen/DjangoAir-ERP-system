@@ -266,3 +266,19 @@ class StaffOptionDetailView(generics.RetrieveUpdateDestroyAPIView):
     queryset = Option.objects.all()
     serializer_class = OptionSerializer
     permission_classes = [IsSupervisor]
+
+
+class StaffSupervisorAnalyticsView(APIView):
+    """Supervisor revenue, cabin load factor, luggage/ancillary fees, cancellation rate & fleet KPIs."""
+
+    permission_classes = [IsSupervisor]
+
+    def get(self, request):
+        from .analytics import compute_supervisor_analytics
+
+        raw_days = request.query_params.get("days", "30")
+        try:
+            days = int(raw_days)
+        except (TypeError, ValueError):
+            days = 30
+        return Response(compute_supervisor_analytics(days=days))

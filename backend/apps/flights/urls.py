@@ -9,6 +9,7 @@ from .views import (
     StaffFlightListCreateView,
     StaffOptionDetailView,
     StaffOptionListCreateView,
+    StaffSupervisorAnalyticsView,
 )
 
 urlpatterns = [
@@ -20,4 +21,5 @@ urlpatterns = [
     path("staff/flights/<uuid:pk>/cancel/", StaffFlightCancelView.as_view(), name="staff-flight-cancel"),
     path("staff/options/", StaffOptionListCreateView.as_view(), name="staff-option-list-create"),
     path("staff/options/<uuid:pk>/", StaffOptionDetailView.as_view(), name="staff-option-detail"),
+    path("staff/analytics/", StaffSupervisorAnalyticsView.as_view(), name="staff-analytics"),
 ]
