@@ -112,6 +112,10 @@ test.describe("DjangoAir ERP End-to-End Browser Flows", () => {
     await page.click("#staff-login-btn");
     await expect(page.getByRole("button", { name: /Supervisor Control \(L3\)/ })).toBeVisible();
 
+    await expect(page.getByText("Revenue, Load Factor & Operations Dashboard")).toBeVisible();
+    await expect(page.getByText("Crew & Pilot Scheduling")).toBeVisible();
+    await expect(page.getByText("Aircraft Maintenance & Airworthiness")).toBeVisible();
+
     const optName = `E2E Lounge ${Date.now()}`;
     await page.fill('input[placeholder*="Option name"]', optName);
     await page.getByRole("button", { name: "Add Option" }).click();
@@ -182,6 +186,8 @@ test.describe("DjangoAir ERP End-to-End Browser Flows", () => {
     await page.click("#fill-demo-customer-btn");
     await page.click("#cabinet-login-btn");
 
+    await expect(page.getByText("DjangoAir SkyMiles Frequent Flyer")).toBeVisible();
+    await expect(page.getByText("SILVER TIER", { exact: true })).toBeVisible();
     await expect(page.getByText("Privacy & Data Governance Center")).toBeVisible();
 
     // Toggle Privacy Policy consent switch and verify immutable ledger update

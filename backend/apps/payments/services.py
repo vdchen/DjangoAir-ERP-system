@@ -51,10 +51,13 @@ class BalanceTopUpResult:
 
 
 def _finalize_paid_booking(booking: Booking, payment: Payment) -> tuple[Booking, str | None]:
-    """Transition booking & tickets to PAID, provision guest cabinet password, and emit events."""
+    """Transition booking & tickets to PAID, accrue loyalty miles, provision guest cabinet password, and emit events."""
+    from apps.loyalty.services import accrue_miles_for_paid_booking
+
     booking.status = BookingStatus.PAID
     booking.save(update_fields=["status"])
     booking.tickets.filter(status=TicketStatus.RESERVED).update(status=TicketStatus.PAID)
+    accrue_miles_for_paid_booking(booking)
 
     generated_password = None
     if not booking.user.has_usable_password():

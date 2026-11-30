@@ -80,8 +80,19 @@ class FlightCreateSerializer(serializers.ModelSerializer):
         read_only_fields = ["id", "status"]
 
     def validate(self, attrs):
+        from apps.fleet.models import AirplaneOperationalStatus
+
         if attrs["origin"] == attrs["destination"]:
             raise serializers.ValidationError("Origin and destination airports must differ.")
         if attrs["arrival_time"] <= attrs["departure_time"]:
             raise serializers.ValidationError("Arrival time must be after departure time.")
+        if attrs["airplane"].operational_status == AirplaneOperationalStatus.GROUNDED:
+            raise serializers.ValidationError(
+                {
+                    "airplane": (
+                        f"Cannot schedule a flight on grounded airplane "
+                        f"{attrs['airplane'].registration_number}."
+                    )
+                }
+            )
         return attrs

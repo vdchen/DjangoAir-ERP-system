@@ -3,6 +3,8 @@
     <div v-if="error" class="alert alert-danger py-2 small">{{ error }}</div>
     <div v-if="success" class="alert alert-success py-2 small">{{ success }}</div>
 
+    <SupervisorAnalyticsCard ref="analyticsCard" :api="api" />
+
     <div class="mb-4">
       <SupervisorFlightsCard
         :flight-form="flightForm"
@@ -24,16 +26,30 @@
       @create-option="createOption"
       @delete-option="deleteOption"
     />
+
+    <SupervisorFleetOpsPanel
+      :api="api"
+      :flights="flights"
+      :airplanes="airplanes"
+      @fleet-updated="refreshWithAnalytics"
+    />
   </section>
 </template>
 
 <script>
+import SupervisorAnalyticsCard from "./SupervisorAnalyticsCard.vue";
+import SupervisorFleetOpsPanel from "./SupervisorFleetOpsPanel.vue";
 import SupervisorFlightsCard from "./SupervisorFlightsCard.vue";
 import SupervisorTeamOptionsGrid from "./SupervisorTeamOptionsGrid.vue";
 
 export default {
   name: "SupervisorPanel",
-  components: { SupervisorFlightsCard, SupervisorTeamOptionsGrid },
+  components: {
+    SupervisorAnalyticsCard,
+    SupervisorFleetOpsPanel,
+    SupervisorFlightsCard,
+    SupervisorTeamOptionsGrid,
+  },
   props: { api: { type: Object, required: true } },
   data() {
     const dep = new Date(Date.now() + 48 * 3600 * 1000);
@@ -74,6 +90,12 @@ export default {
     await this.loadAll();
   },
   methods: {
+    async refreshWithAnalytics() {
+      await this.loadAll();
+      if (this.$refs.analyticsCard) {
+        await this.$refs.analyticsCard.loadAnalytics();
+      }
+    },
     async loadAll() {
       try {
         const [airports, airplanes, flights, staffUsers, options] = await Promise.all([

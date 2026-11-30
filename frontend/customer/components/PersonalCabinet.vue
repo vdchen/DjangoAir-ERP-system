@@ -61,6 +61,9 @@
         </div>
       </div>
 
+      <!-- Loyalty Miles & Frequent-Flyer Tier Card -->
+      <LoyaltyCard :api="api" />
+
       <!-- Upcoming Flights -->
       <div class="da-card p-4 mb-4">
         <h2 class="h5 fw-bold mb-3">Upcoming Flights &amp; Online Check-In</h2>
@@ -156,11 +159,12 @@
 import { formatDateTime } from "../../shared/api";
 import CabinetAuthCard from "./CabinetAuthCard.vue";
 import CopilotAssistant from "./CopilotAssistant.vue";
+import LoyaltyCard from "./LoyaltyCard.vue";
 import PrivacyCenter from "./PrivacyCenter.vue";
 
 export default {
   name: "PersonalCabinet",
-  components: { CabinetAuthCard, CopilotAssistant, PrivacyCenter },
+  components: { CabinetAuthCard, CopilotAssistant, LoyaltyCard, PrivacyCenter },
   props: {
     api: { type: Object, required: true },
     prefillEmail: { type: String, default: "" },

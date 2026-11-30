@@ -81,7 +81,16 @@ class TicketSerializer(serializers.ModelSerializer):
 class DiscountSerializer(serializers.ModelSerializer):
     class Meta:
         model = Discount
-        fields = ["id", "code", "discount_type", "value", "valid_from", "valid_until", "is_active"]
+        fields = [
+            "id",
+            "code",
+            "discount_type",
+            "value",
+            "valid_from",
+            "valid_until",
+            "is_active",
+            "min_loyalty_tier",
+        ]
 
 
 class BookingSerializer(serializers.ModelSerializer):
@@ -97,6 +106,8 @@ class BookingSerializer(serializers.ModelSerializer):
             "discount_code",
             "subtotal_amount",
             "discount_amount",
+            "miles_redeemed",
+            "miles_discount_amount",
             "total_amount",
             "status",
             "created_at",
@@ -119,6 +130,7 @@ class BookingCreateSerializer(serializers.Serializer):
         child=serializers.UUIDField(), required=False, default=list
     )
     discount_code = serializers.CharField(required=False, allow_blank=True, allow_null=True)
+    redeem_miles = serializers.IntegerField(min_value=0, required=False, default=0)
 
 
 class DiscountValidateSerializer(serializers.Serializer):

@@ -84,7 +84,10 @@ def create_booking(
     return_seat_type_id=None,
     hold_token: str | None = None,
     return_hold_token: str | None = None,
+    redeem_miles: int = 0,
 ) -> Booking:
+    from apps.loyalty.services import redeem_miles_for_booking, user_meets_loyalty_tier
+
     if not passengers_data:
         raise ValidationError({"passengers": "At least one passenger is required."})
 
@@ -166,6 +169,17 @@ def create_booking(
             user.save(update_fields=["password"])
         CustomerProfile.objects.get_or_create(user=user)
 
+    if discount and discount.min_loyalty_tier and not user_meets_loyalty_tier(
+        user, discount.min_loyalty_tier
+    ):
+        raise ValidationError(
+            {
+                "discount_code": (
+                    f"Promo code {discount.code} requires {discount.min_loyalty_tier} loyalty tier or higher."
+                )
+            }
+        )
+
     selected_options = list(Option.objects.filter(id__in=(option_ids or []), is_active=True))
     options_sum = sum((opt.price for opt in selected_options), Decimal("0.00")).quantize(
         Decimal("0.01")
@@ -237,6 +251,23 @@ def create_booking(
         transaction.on_commit(lambda keys=list(release_keys): cache.delete_many(keys))
 
     booking.recalculate_totals()
+
+    if redeem_miles > 0:
+        if not authenticated_user or not authenticated_user.is_authenticated:
+            raise ValidationError(
+                {"redeem_miles": "Sign in to your Personal Cabinet to redeem loyalty miles."}
+            )
+        miles_discount = redeem_miles_for_booking(
+            user=user,
+            booking=booking,
+            miles_to_redeem=redeem_miles,
+            subtotal_after_promo=booking.total_amount,
+        )
+        booking.miles_redeemed = redeem_miles
+        booking.miles_discount_amount = miles_discount
+        booking.save(update_fields=["miles_redeemed", "miles_discount_amount"])
+        booking.recalculate_totals()
+
     return booking
 
 
@@ -347,10 +378,12 @@ def staff_check_in(
 
 @transaction.atomic
 def staff_board_passenger(*, ticket_code: str, staff_user: User) -> Ticket:
+    from apps.fleet.models import AirplaneOperationalStatus
+
     try:
         ticket = (
             Ticket.objects.select_for_update()
-            .select_related("booking", "flight", "passenger", "seat_type")
+            .select_related("booking", "flight__airplane", "passenger", "seat_type")
             .get(ticket_code__iexact=ticket_code.strip())
         )
     except Ticket.DoesNotExist as exc:
@@ -358,6 +391,15 @@ def staff_board_passenger(*, ticket_code: str, staff_user: User) -> Ticket:
 
     if ticket.flight.status == FlightStatus.CANCELLED:
         raise ValidationError({"flight": "Cannot board a cancelled flight."})
+    if ticket.flight.airplane.operational_status == AirplaneOperationalStatus.GROUNDED:
+        raise ValidationError(
+            {
+                "flight": (
+                    f"Boarding blocked: aircraft {ticket.flight.airplane.registration_number} "
+                    "is currently grounded for maintenance."
+                )
+            }
+        )
     if ticket.status == TicketStatus.BOARDED:
         raise ValidationError({"status": "Passenger is already boarded."})
     if ticket.status != TicketStatus.CHECKED_IN:

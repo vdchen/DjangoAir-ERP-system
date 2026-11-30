@@ -37,6 +37,9 @@ INSTALLED_APPS = [
     "apps.integrations",
     "apps.copilot",
     "apps.privacy",
+    "apps.crew",
+    "apps.maintenance",
+    "apps.loyalty",
 ]
 
 MIDDLEWARE = [
