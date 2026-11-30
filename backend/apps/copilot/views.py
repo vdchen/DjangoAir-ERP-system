@@ -67,11 +67,14 @@ class CopilotAssistView(APIView):
         return Response(
             {
                 "provider": result["provider"],
+                "intent": result["intent"],
                 "answer": result["answer"],
                 "citations": result["citations"],
                 "tool_trace": result["tool_trace"],
                 "alternatives": result["alternatives"],
                 "proposal": proposal_data,
+                "structured_output": result["structured_output"],
+                "grounding_audit": result["grounding_audit"],
             },
             status=status.HTTP_200_OK,
         )

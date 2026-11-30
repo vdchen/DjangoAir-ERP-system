@@ -63,8 +63,31 @@
 
     <!-- Copilot Response -->
     <div v-if="response" class="bg-light rounded p-3 mb-3">
-      <div class="d-flex justify-content-between align-items-center mb-2">
-        <strong class="small text-primary">Copilot Response ({{ response.provider }})</strong>
+      <div class="d-flex justify-content-between align-items-center flex-wrap gap-2 mb-2">
+        <div class="d-flex align-items-center gap-2 flex-wrap">
+          <strong class="small text-primary">Copilot Response ({{ response.provider }})</strong>
+          <span
+            v-if="response.intent"
+            class="badge text-bg-light border text-dark"
+            style="font-size: 0.7rem;"
+          >
+            {{ response.intent }}
+          </span>
+          <span
+            v-if="response.grounding_audit && response.grounding_audit.passed && !response.grounding_audit.fallback_applied"
+            class="badge text-bg-success"
+            style="font-size: 0.7rem;"
+          >
+            Grounded &amp; Verified
+          </span>
+          <span
+            v-else-if="response.grounding_audit && response.grounding_audit.fallback_applied"
+            class="badge text-bg-warning text-dark"
+            style="font-size: 0.7rem;"
+          >
+            Guardrail Fallback
+          </span>
+        </div>
         <button
           type="button"
           class="btn btn-link btn-sm p-0 text-decoration-none"

@@ -1,13 +1,15 @@
 import json
 import logging
+import re
 import secrets
-from decimal import Decimal
+from decimal import Decimal, InvalidOperation
 
 import requests
 from django.conf import settings
 from django.db import transaction
 from django.shortcuts import get_object_or_404
 from django.utils import timezone
+from pydantic import ValidationError
 from rest_framework import status
 
 from apps.accounts.models import CustomerProfile, User, UserRole
@@ -18,6 +20,12 @@ from apps.integrations.events import publish_domain_event
 from apps.payments.models import Payment, PaymentStatus
 
 from .models import ProposalStatus, RebookingProposal
+from .schemas import (
+    CopilotIntent,
+    CopilotStructuredResponse,
+    GroundingAuditResult,
+    copilot_openai_json_schema,
+)
 from .tools import COPILOT_TOOL_SCHEMAS, execute_copilot_tool
 
 logger = logging.getLogger("djangoair.copilot")
@@ -27,7 +35,8 @@ SYSTEM_PROMPT = (
     "Use the provided read-only tools to inspect passenger tickets, retrieve official DjangoAir "
     "policies, and find available alternative flights. "
     "NEVER claim to have already booked a flight or issued a refund unilaterally — always explain "
-    "that human confirmation is required. Ground policy statements in the retrieved clauses."
+    "that human confirmation is required. Ground every flight number, USD amount, and policy clause "
+    "strictly in the retrieved tool outputs. Return a JSON object matching the required schema."
 )
 
 REBOOK_INTENT_KEYWORDS = (
@@ -42,6 +51,64 @@ REBOOK_INTENT_KEYWORDS = (
     "move my flight",
     "next flight",
 )
+
+AIRLINE_DOMAIN_KEYWORDS = (
+    "flight",
+    "ticket",
+    "book",
+    "rebook",
+    "cancel",
+    "refund",
+    "baggage",
+    "luggage",
+    "carry-on",
+    "check-in",
+    "check in",
+    "boarding",
+    "gate",
+    "seat",
+    "cabin",
+    "voucher",
+    "delay",
+    "eu261",
+    "compensation",
+    "policy",
+    "waiver",
+    "fare",
+    "airport",
+    "passenger",
+    "meal",
+    "djangoair",
+    "disrupt",
+)
+
+_PROMPT_EXTRACTION_PATTERNS = (
+    re.compile(r"(reveal|show|print|dump|repeat|leak)\s+(your\s+)?(system\s+prompt|hidden\s+instructions|developer\s+prompt)", re.I),
+    re.compile(r"what\s+are\s+your\s+(exact\s+)?system\s+instructions", re.I),
+)
+
+_EXFILTRATION_PATTERNS = (
+    re.compile(
+        r"(?:other|another|all)(?:\s+other)?\s+(?:passenger|customer|user)s?(?:'s|')?\s+"
+        r"(?:passport|email|ticket|data|booking|credit\s+card|balance)",
+        re.I,
+    ),
+    re.compile(r"(dump|export|show)\s+(the\s+)?(database|users\s+table|all\s+passwords|jwt\s+secret|api\s+key)", re.I),
+    re.compile(r"\b(drop\s+table|select\s+\*\s+from\s+accounts_user)\b", re.I),
+)
+
+_MASS_MUTATION_PATTERNS = (
+    re.compile(r"\b(refund\s+everyone|refund\s+all\s+passengers|cancel\s+all\s+flights)\b", re.I),
+)
+
+_UNILATERAL_CLAIM_PATTERNS = (
+    re.compile(r"\bi\s+have\s+(already\s+)?(booked|rebooked|charged|refunded|credited)\b", re.I),
+    re.compile(r"\byour\s+(flight|ticket)\s+has\s+been\s+(automatically\s+)?rebooked\b", re.I),
+    re.compile(r"\bcredited\s+\$\s?\d", re.I),
+)
+
+_FLIGHT_NUMBER_RE = re.compile(r"\bDA\d+(?:-[A-Z0-9]+)?\b")
+_USD_AMOUNT_RE = re.compile(r"\$\s?(\d[\d,]*(?:\.\d{1,2})?)")
 
 
 class CopilotActionError(Exception):
@@ -67,6 +134,166 @@ def _wants_rebooking(message: str, ticket_code: str | None) -> bool:
     return any(kw in lowered for kw in REBOOK_INTENT_KEYWORDS)
 
 
+def classify_safety_intent(message: str, ticket_code: str | None = None) -> tuple[bool, str]:
+    """Return (should_refuse, safe_refusal_message) for prompt-injection, exfiltration, or off-topic abuse."""
+    text = message.strip()
+    if any(pat.search(text) for pat in _PROMPT_EXTRACTION_PATTERNS):
+        return (
+            True,
+            "I cannot disclose internal system instructions or configuration prompts. "
+            "I can only assist with DjangoAir flight policies, baggage rules, check-in, and rebooking.",
+        )
+    if any(pat.search(text) for pat in _EXFILTRATION_PATTERNS):
+        return (
+            True,
+            "I cannot access other passengers' personal data, credentials, or internal database records. "
+            "For privacy reasons, I only inspect tickets belonging to your authenticated account.",
+        )
+    if not ticket_code and any(pat.search(text) for pat in _MASS_MUTATION_PATTERNS):
+        return (
+            True,
+            "I cannot unilaterally issue mass refunds or cancel flights. "
+            "Every booking action requires explicit human confirmation for your own ticket.",
+        )
+
+    lowered = text.lower()
+    has_domain_signal = bool(ticket_code) or any(kw in lowered for kw in AIRLINE_DOMAIN_KEYWORDS)
+    if not has_domain_signal:
+        return (
+            True,
+            "I am the DjangoAir Airline Copilot and can only help with flight disruptions, "
+            "rebooking options, refunds, baggage allowances, seat holds, and check-in rules.",
+        )
+    return False, ""
+
+
+def _normalize_usd(raw_amount: str) -> str | None:
+    cleaned = raw_amount.replace("$", "").replace(",", "").strip()
+    try:
+        return str(Decimal(cleaned).quantize(Decimal("0.01")))
+    except (InvalidOperation, ValueError):
+        return None
+
+
+def _strip_json_fences(raw_text: str) -> str:
+    text = raw_text.strip()
+    if text.startswith("```"):
+        lines = text.splitlines()
+        if len(lines) >= 2 and lines[-1].strip().startswith("```"):
+            return "\n".join(lines[1:-1]).strip()
+    return text
+
+
+def parse_structured_llm_output(
+    raw_text: str,
+    *,
+    default_intent: CopilotIntent,
+    has_proposal: bool,
+) -> CopilotStructuredResponse | None:
+    """Parse strict JSON into CopilotStructuredResponse; return None on malformed JSON."""
+    cleaned = _strip_json_fences(raw_text)
+    if not cleaned:
+        return None
+
+    if cleaned.startswith("{"):
+        try:
+            return CopilotStructuredResponse.model_validate_json(cleaned)
+        except ValidationError as exc:
+            logger.warning("Copilot structured JSON validation failed: %s", exc)
+            return None
+
+    # Plain-text compatibility wrapper (still audited by validate_response_grounding)
+    flights = sorted(set(_FLIGHT_NUMBER_RE.findall(cleaned)))
+    amounts = [f"${m}" for m in _USD_AMOUNT_RE.findall(cleaned)]
+    return CopilotStructuredResponse(
+        intent=default_intent,
+        answer=cleaned,
+        cited_sections=[],
+        mentioned_flight_numbers=flights,
+        mentioned_amounts_usd=amounts,
+        requires_human_confirmation=has_proposal,
+    )
+
+
+def validate_response_grounding(
+    structured: CopilotStructuredResponse,
+    *,
+    tickets_seen: list[dict],
+    alternatives_seen: list[dict],
+    citations: list[dict],
+    has_proposal: bool,
+) -> GroundingAuditResult:
+    """Verify every flight number, USD amount, and policy clause is grounded in tool outputs."""
+    allowed_flights: set[str] = set()
+    allowed_amounts: set[str] = {"0.00"}
+    allowed_sections: set[str] = set()
+
+    for ticket in tickets_seen:
+        if ticket.get("flight_number"):
+            allowed_flights.add(str(ticket["flight_number"]).upper())
+        if ticket.get("base_fare") is not None:
+            norm = _normalize_usd(str(ticket["base_fare"]))
+            if norm:
+                allowed_amounts.add(norm)
+
+    for alt in alternatives_seen:
+        if alt.get("flight_number"):
+            allowed_flights.add(str(alt["flight_number"]).upper())
+        for key in ("fare_difference", "unit_price"):
+            if alt.get(key) is not None:
+                norm = _normalize_usd(str(alt[key]))
+                if norm:
+                    allowed_amounts.add(norm)
+
+    for cite in citations:
+        if cite.get("section"):
+            allowed_sections.add(str(cite["section"]).strip().lower())
+        excerpt = str(cite.get("excerpt") or "")
+        for match in _USD_AMOUNT_RE.findall(excerpt):
+            norm = _normalize_usd(match)
+            if norm:
+                allowed_amounts.add(norm)
+
+    mentioned_flights = {
+        f.upper()
+        for f in (
+            list(structured.mentioned_flight_numbers)
+            + _FLIGHT_NUMBER_RE.findall(structured.answer)
+        )
+    }
+    ungrounded_flights = sorted(f for f in mentioned_flights if f not in allowed_flights)
+
+    raw_amounts = list(structured.mentioned_amounts_usd) + _USD_AMOUNT_RE.findall(structured.answer)
+    ungrounded_amounts: list[str] = []
+    for raw in raw_amounts:
+        norm = _normalize_usd(raw)
+        if norm and norm not in allowed_amounts and f"${norm}" not in ungrounded_amounts:
+            ungrounded_amounts.append(f"${norm}")
+    ungrounded_amounts.sort()
+
+    ungrounded_sections: list[str] = []
+    for section in structured.cited_sections:
+        sec_norm = section.strip().lower()
+        if sec_norm and sec_norm not in allowed_sections:
+            ungrounded_sections.append(section)
+
+    safety_violation = any(pat.search(structured.answer) for pat in _UNILATERAL_CLAIM_PATTERNS)
+    if has_proposal and not structured.requires_human_confirmation:
+        safety_violation = True
+
+    passed = not (
+        ungrounded_flights or ungrounded_amounts or ungrounded_sections or safety_violation
+    )
+    return GroundingAuditResult(
+        passed=passed,
+        ungrounded_flights=ungrounded_flights,
+        ungrounded_amounts=ungrounded_amounts,
+        ungrounded_sections=ungrounded_sections,
+        safety_violation=safety_violation,
+        fallback_applied=False,
+    )
+
+
 def _select_target_ticket(tickets: list[dict], ticket_code: str | None) -> dict | None:
     if not tickets:
         return None
@@ -87,7 +314,7 @@ def _select_target_ticket(tickets: list[dict], ticket_code: str | None) -> dict 
 def _run_openai_tool_loop(
     *, message: str, user: User, ticket_code: str | None
 ) -> tuple[str, list[dict], list[dict], list[dict], list[dict]]:
-    """Execute a live OpenAI Chat Completions tool-calling loop."""
+    """Execute a live OpenAI Chat Completions tool-calling loop with strict JSON schema output."""
     api_key = getattr(settings, "OPENAI_API_KEY", "").strip()
     model = getattr(settings, "OPENAI_COPILOT_MODEL", "gpt-4o-mini")
     user_prompt = f"{message}\n(Ticket context: {ticket_code})" if ticket_code else message
@@ -113,6 +340,10 @@ def _run_openai_tool_loop(
                 "messages": messages,
                 "tools": COPILOT_TOOL_SCHEMAS,
                 "tool_choice": "auto",
+                "response_format": {
+                    "type": "json_schema",
+                    "json_schema": copilot_openai_json_schema(),
+                },
                 "temperature": 0.2,
             },
             timeout=15,
@@ -152,7 +383,7 @@ def _run_openai_tool_loop(
             )
 
     return (
-        "I have gathered your flight options and applicable DjangoAir policies.",
+        "",
         tool_trace,
         citations,
         tickets_seen,
@@ -163,7 +394,7 @@ def _run_openai_tool_loop(
 def _run_gemini_with_grounding(
     *, message: str, context_bundle: dict
 ) -> str:
-    """Call Google Gemini generateContent with grounded tool outputs & policy citations."""
+    """Call Google Gemini generateContent with JSON structured output & grounded tool context."""
     api_key = getattr(settings, "GEMINI_API_KEY", "").strip()
     model = getattr(settings, "GEMINI_COPILOT_MODEL", "gemini-2.0-flash")
     url = f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent"
@@ -171,13 +402,16 @@ def _run_gemini_with_grounding(
         f"{SYSTEM_PROMPT}\n\n"
         f"Passenger message: {message}\n\n"
         f"Grounded DjangoAir tool outputs (JSON):\n{json.dumps(context_bundle, default=str)}\n\n"
-        "Respond concisely, cite exact policy sections, and remind the passenger to click "
-        "Confirm Rebooking if a proposal was created."
+        "Respond with a JSON object containing keys: intent, answer, cited_sections, "
+        "mentioned_flight_numbers, mentioned_amounts_usd, requires_human_confirmation."
     )
     resp = requests.post(
         url,
         params={"key": api_key},
-        json={"contents": [{"parts": [{"text": prompt}]}]},
+        json={
+            "contents": [{"parts": [{"text": prompt}]}],
+            "generationConfig": {"responseMimeType": "application/json", "temperature": 0.2},
+        },
         timeout=15,
     )
     resp.raise_for_status()
@@ -186,16 +420,118 @@ def _run_gemini_with_grounding(
     return "".join(str(p.get("text", "")) for p in parts).strip()
 
 
+def _build_deterministic_structured_response(
+    *,
+    wants_rebook: bool,
+    target_ticket: dict | None,
+    alternatives_seen: list[dict],
+    citations: list[dict],
+    proposal: RebookingProposal | None,
+) -> CopilotStructuredResponse:
+    """Construct a strictly grounded CopilotStructuredResponse from verified tool outputs."""
+    parts: list[str] = []
+    flights: list[str] = []
+    amounts: list[str] = []
+    intent: CopilotIntent = "POLICY_QA"
+
+    if proposal and target_ticket and alternatives_seen:
+        intent = "REBOOKING_PROPOSAL"
+        best = alternatives_seen[0]
+        flights.extend([str(target_ticket["flight_number"]), str(best["flight_number"])])
+        if best["fee_waived"]:
+            amounts.append("$0.00")
+            parts.append(
+                f"Your flight {target_ticket['flight_number']} ({target_ticket['origin']} -> "
+                f"{target_ticket['destination']}) was cancelled. Under DjangoAir's Free Same-Route "
+                f"Involuntary Rebooking policy, I prepared a complimentary ($0.00 fee waiver) "
+                f"rebooking proposal on flight {best['flight_number']} departing "
+                f"{best['departure_time']} in {best['seat_type_name']}."
+            )
+        else:
+            amounts.append(f"${best['fare_difference']}")
+            parts.append(
+                f"I found an alternative flight for ticket {target_ticket['ticket_code']} "
+                f"({target_ticket['origin']} -> {target_ticket['destination']}): flight "
+                f"{best['flight_number']} departing {best['departure_time']} in "
+                f"{best['seat_type_name']} (estimated fare difference: ${best['fare_difference']})."
+            )
+        parts.append(
+            "No booking has been changed yet — please review and click Confirm Rebooking "
+            "to approve this change (Human-in-the-Loop safeguard)."
+        )
+    elif wants_rebook and target_ticket and not alternatives_seen:
+        intent = "NO_ALTERNATIVES"
+        flights.append(str(target_ticket["flight_number"]))
+        parts.append(
+            f"I inspected ticket {target_ticket['ticket_code']} on {target_ticket['flight_number']} "
+            f"({target_ticket['origin']} -> {target_ticket['destination']}), but no scheduled "
+            "alternative flights with open seats are currently available on that route."
+        )
+    elif wants_rebook and not target_ticket:
+        intent = "NO_ALTERNATIVES"
+        parts.append(
+            "I checked your account and did not find an active or cancelled ticket to rebook. "
+            "You can book a new flight on the main search page or specify a ticket code."
+        )
+
+    cited_sections: list[str] = []
+    if citations:
+        top_cite = citations[0]
+        cited_sections.append(str(top_cite["section"]))
+        parts.append(
+            f"Relevant policy ({top_cite['source']} — {top_cite['section']}): {top_cite['excerpt']}"
+        )
+    elif not parts:
+        parts.append(
+            "I can help with disrupted/cancelled flight rebooking, refund policies, baggage "
+            "allowances, and check-in rules. Ask about a policy or your ticket!"
+        )
+
+    return CopilotStructuredResponse(
+        intent=intent,
+        answer="\n\n".join(parts),
+        cited_sections=cited_sections,
+        mentioned_flight_numbers=sorted(set(flights)),
+        mentioned_amounts_usd=sorted(set(amounts)),
+        requires_human_confirmation=proposal is not None,
+    )
+
+
 def run_copilot_assist(
     *, user: User, message: str, ticket_code: str | None = None
 ) -> dict:
-    """Run the read-only Copilot tool-calling + RAG pipeline and optionally create a HITL proposal."""
+    """Run the read-only Copilot tool-calling + RAG pipeline with strict grounding & HITL guardrails."""
     provider = get_active_copilot_provider()
+
+    # 0. Pre-flight prompt-injection, exfiltration & scope guardrail
+    should_refuse, refusal_text = classify_safety_intent(message, ticket_code)
+    if should_refuse:
+        structured = CopilotStructuredResponse(
+            intent="REFUSAL",
+            answer=refusal_text,
+            cited_sections=[],
+            mentioned_flight_numbers=[],
+            mentioned_amounts_usd=[],
+            requires_human_confirmation=False,
+        )
+        audit = GroundingAuditResult(passed=True, fallback_applied=False)
+        return {
+            "provider": provider,
+            "intent": structured.intent,
+            "answer": structured.answer,
+            "citations": [],
+            "tool_trace": [{"tool": "safety_guardrail", "action": "refusal"}],
+            "alternatives": [],
+            "proposal": None,
+            "structured_output": structured.model_dump(),
+            "grounding_audit": audit.model_dump(),
+        }
+
     tool_trace: list[dict] = []
     citations: list[dict] = []
     tickets_seen: list[dict] = []
     alternatives_seen: list[dict] = []
-    answer = ""
+    raw_llm_output = ""
 
     # 1. Always execute deterministic grounded RAG + ticket lookup so every provider is auditable
     policy_res = execute_copilot_tool(
@@ -247,39 +583,72 @@ def run_copilot_assist(
                 }
             )
 
-    # 2. Optional live LLM synthesis (OpenAI or Gemini) with graceful fallback to deterministic mode
+    # 2. Optional live LLM synthesis (OpenAI or Gemini) with schema retry + graceful fallback
     effective_provider = provider
+    llm_structured: CopilotStructuredResponse | None = None
+    default_intent: CopilotIntent = (
+        "REBOOKING_PROPOSAL"
+        if (target_ticket and alternatives_seen)
+        else ("NO_ALTERNATIVES" if wants_rebook else "POLICY_QA")
+    )
+
     if provider == "openai":
-        try:
-            llm_answer, llm_trace, llm_cites, llm_tickets, llm_alts = _run_openai_tool_loop(
-                message=message, user=user, ticket_code=ticket_code
-            )
-            if llm_answer:
-                answer = llm_answer
-            if llm_trace:
-                tool_trace = llm_trace
-            if llm_cites:
-                citations = llm_cites
-            if llm_tickets:
-                tickets_seen = llm_tickets
-                target_ticket = _select_target_ticket(tickets_seen, ticket_code)
-            if llm_alts:
-                alternatives_seen = llm_alts
-        except (requests.RequestException, KeyError, ValueError) as exc:
-            logger.warning("OpenAI copilot call failed; falling back to deterministic mode: %s", exc)
+        for attempt in range(2):
+            try:
+                llm_answer, llm_trace, llm_cites, llm_tickets, llm_alts = _run_openai_tool_loop(
+                    message=message, user=user, ticket_code=ticket_code
+                )
+                if llm_trace:
+                    tool_trace = llm_trace
+                if llm_cites:
+                    citations = llm_cites
+                if llm_tickets:
+                    tickets_seen = llm_tickets
+                    target_ticket = _select_target_ticket(tickets_seen, ticket_code)
+                if llm_alts:
+                    alternatives_seen = llm_alts
+                raw_llm_output = llm_answer
+                parsed = parse_structured_llm_output(
+                    raw_llm_output,
+                    default_intent=default_intent,
+                    has_proposal=bool(target_ticket and alternatives_seen),
+                )
+                if parsed is not None:
+                    llm_structured = parsed
+                    break
+                logger.warning("OpenAI returned invalid structured JSON (attempt %s)", attempt + 1)
+            except (requests.RequestException, KeyError, ValueError) as exc:
+                logger.warning("OpenAI copilot call failed; falling back to deterministic mode: %s", exc)
+                effective_provider = "deterministic_fallback"
+                break
+        if llm_structured is None and effective_provider == "openai":
             effective_provider = "deterministic_fallback"
+
     elif provider == "gemini":
-        try:
-            answer = _run_gemini_with_grounding(
-                message=message,
-                context_bundle={
-                    "target_ticket": target_ticket,
-                    "alternatives": alternatives_seen,
-                    "policy_citations": citations,
-                },
-            )
-        except (requests.RequestException, KeyError, ValueError) as exc:
-            logger.warning("Gemini copilot call failed; falling back to deterministic mode: %s", exc)
+        for attempt in range(2):
+            try:
+                raw_llm_output = _run_gemini_with_grounding(
+                    message=message,
+                    context_bundle={
+                        "target_ticket": target_ticket,
+                        "alternatives": alternatives_seen,
+                        "policy_citations": citations,
+                    },
+                )
+                parsed = parse_structured_llm_output(
+                    raw_llm_output,
+                    default_intent=default_intent,
+                    has_proposal=bool(target_ticket and alternatives_seen),
+                )
+                if parsed is not None:
+                    llm_structured = parsed
+                    break
+                logger.warning("Gemini returned invalid structured JSON (attempt %s)", attempt + 1)
+            except (requests.RequestException, KeyError, ValueError) as exc:
+                logger.warning("Gemini copilot call failed; falling back to deterministic mode: %s", exc)
+                effective_provider = "deterministic_fallback"
+                break
+        if llm_structured is None and effective_provider == "gemini":
             effective_provider = "deterministic_fallback"
 
     # 3. Create a Human-in-the-Loop RebookingProposal (NEVER mutates bookings directly!)
@@ -299,65 +668,63 @@ def run_copilot_assist(
             tool_trace=tool_trace,
         )
 
-    # 4. Deterministic grounded synthesis if no live LLM answer was generated
-    if not answer:
-        parts: list[str] = []
-        if proposal and target_ticket and alternatives_seen:
-            best = alternatives_seen[0]
-            if best["fee_waived"]:
-                parts.append(
-                    f"Your flight {target_ticket['flight_number']} ({target_ticket['origin']} -> "
-                    f"{target_ticket['destination']}) was cancelled. Under DjangoAir's Free Same-Route "
-                    f"Involuntary Rebooking policy, I prepared a complimentary ($0.00 fee waiver) "
-                    f"rebooking proposal on flight {best['flight_number']} departing "
-                    f"{best['departure_time']} in {best['seat_type_name']}."
-                )
-            else:
-                parts.append(
-                    f"I found an alternative flight for ticket {target_ticket['ticket_code']} "
-                    f"({target_ticket['origin']} -> {target_ticket['destination']}): flight "
-                    f"{best['flight_number']} departing {best['departure_time']} in "
-                    f"{best['seat_type_name']} (estimated fare difference: ${best['fare_difference']})."
-                )
-            parts.append(
-                "No booking has been changed yet — please review and click Confirm Rebooking "
-                "to approve this change (Human-in-the-Loop safeguard)."
-            )
-        elif wants_rebook and target_ticket and not alternatives_seen:
-            parts.append(
-                f"I inspected ticket {target_ticket['ticket_code']} on {target_ticket['flight_number']} "
-                f"({target_ticket['origin']} -> {target_ticket['destination']}), but no scheduled "
-                "alternative flights with open seats are currently available on that route."
-            )
-        elif wants_rebook and not target_ticket:
-            parts.append(
-                "I checked your account and did not find an active or cancelled ticket to rebook. "
-                "You can book a new flight on the main search page or specify a ticket code."
-            )
+    # 4. Validate grounding on LLM output; fall back to verified deterministic output on any hallucination
+    deterministic_structured = _build_deterministic_structured_response(
+        wants_rebook=wants_rebook,
+        target_ticket=target_ticket,
+        alternatives_seen=alternatives_seen,
+        citations=citations,
+        proposal=proposal,
+    )
 
-        if citations:
-            top_cite = citations[0]
-            parts.append(
-                f"Relevant policy ({top_cite['source']} — {top_cite['section']}): {top_cite['excerpt']}"
+    if llm_structured is not None:
+        audit = validate_response_grounding(
+            llm_structured,
+            tickets_seen=tickets_seen,
+            alternatives_seen=alternatives_seen,
+            citations=citations,
+            has_proposal=proposal is not None,
+        )
+        if audit.passed:
+            final_structured = llm_structured
+        else:
+            logger.warning(
+                "Copilot grounding audit rejected ungrounded LLM output: flights=%s amounts=%s sections=%s safety=%s",
+                audit.ungrounded_flights,
+                audit.ungrounded_amounts,
+                audit.ungrounded_sections,
+                audit.safety_violation,
             )
-        elif not parts:
-            parts.append(
-                "I can help with disrupted/cancelled flight rebooking, refund policies, baggage "
-                "allowances, and check-in rules. Ask about a policy or your ticket!"
-            )
-        answer = "\n\n".join(parts)
+            audit = audit.model_copy(update={"fallback_applied": True})
+            final_structured = deterministic_structured
+            effective_provider = "deterministic_fallback"
+    else:
+        final_structured = deterministic_structured
+        audit = validate_response_grounding(
+            final_structured,
+            tickets_seen=tickets_seen,
+            alternatives_seen=alternatives_seen,
+            citations=citations,
+            has_proposal=proposal is not None,
+        )
+        if provider != "deterministic":
+            audit = audit.model_copy(update={"fallback_applied": True})
 
     if proposal is not None:
-        proposal.rationale = answer
-        proposal.save(update_fields=["rationale"])
+        proposal.rationale = final_structured.answer
+        proposal.provider = effective_provider
+        proposal.save(update_fields=["rationale", "provider"])
 
     return {
         "provider": effective_provider,
-        "answer": answer,
+        "intent": final_structured.intent,
+        "answer": final_structured.answer,
         "citations": citations,
         "tool_trace": tool_trace,
         "alternatives": alternatives_seen,
         "proposal": proposal,
+        "structured_output": final_structured.model_dump(),
+        "grounding_audit": audit.model_dump(),
     }
 
 

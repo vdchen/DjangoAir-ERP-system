@@ -36,6 +36,7 @@ INSTALLED_APPS = [
     "apps.notifications",
     "apps.integrations",
     "apps.copilot",
+    "apps.privacy",
 ]
 
 MIDDLEWARE = [
