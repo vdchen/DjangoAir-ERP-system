@@ -94,6 +94,17 @@ jobs:
           POSTGRES_PORT: 5432
           REDIS_URL: redis://127.0.0.1:6379/0
         run: pytest -v --cov=apps --cov-report=term-missing --cov-fail-under=90
+      - name: Run AI Copilot LLM & RAG evaluation gate
+        working-directory: backend
+        env:
+          DJANGO_SETTINGS_MODULE: config.settings.test
+          POSTGRES_DB: djangoair_test
+          POSTGRES_USER: djangoair
+          POSTGRES_PASSWORD: djangoair_secret
+          POSTGRES_HOST: 127.0.0.1
+          POSTGRES_PORT: 5432
+          REDIS_URL: redis://127.0.0.1:6379/0
+        run: python manage.py run_copilot_evals --min-recall 0.90 --min-mrr 0.80 --min-pass-rate 0.95
 
   flask-services:
     name: Flask Mobile WS & Webhook Mock Tests

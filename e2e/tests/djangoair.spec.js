@@ -166,10 +166,36 @@ test.describe("DjangoAir ERP End-to-End Browser Flows", () => {
     // Ask Copilot for rebooking options on Alice's upcoming flight
     await page.click("#copilot-chip-rebook");
     await expect(page.getByText("Cited Airline Policy Clauses (RAG)")).toBeVisible();
+    await expect(page.getByText("Grounded & Verified")).toBeVisible();
     await expect(page.locator("#copilot-confirm-proposal-btn")).toBeVisible();
 
     // Human-in-the-loop confirmation executes the proposal cleanly
     await page.click("#copilot-confirm-proposal-btn");
     await expect(page.getByText(/Rebooking confirmed!/i)).toBeVisible();
+  });
+
+  test("GDPR Privacy Center logs consent updates and exports DSAR personal data archive", async ({
+    page,
+  }) => {
+    await page.goto("/");
+    await page.click("#nav-personal-cabinet");
+    await page.click("#fill-demo-customer-btn");
+    await page.click("#cabinet-login-btn");
+
+    await expect(page.getByText("Privacy & Data Governance Center")).toBeVisible();
+
+    // Toggle Privacy Policy consent switch and verify immutable ledger update
+    await page.locator("#consent-privacy_policy").click();
+    await expect(
+      page.getByText(/Privacy Policy Processing (granted|withdrawn) and logged\./i)
+    ).toBeVisible();
+
+    // Trigger GDPR Art. 15/20 Right of Access JSON export
+    const [download] = await Promise.all([
+      page.waitForEvent("download"),
+      page.click("#gdpr-export-btn"),
+    ]);
+    expect(download.suggestedFilename()).toBe("djangoair-dsar-export.json");
+    await expect(page.getByText(/Personal data export generated/i)).toBeVisible();
   });
 });

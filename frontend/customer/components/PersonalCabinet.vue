@@ -145,6 +145,9 @@
           </table>
         </div>
       </div>
+
+      <!-- GDPR & Data Privacy Center -->
+      <PrivacyCenter :api="api" :user-email="overview.user.email" @erased="logout" />
     </div>
   </section>
 </template>
@@ -153,10 +156,11 @@
 import { formatDateTime } from "../../shared/api";
 import CabinetAuthCard from "./CabinetAuthCard.vue";
 import CopilotAssistant from "./CopilotAssistant.vue";
+import PrivacyCenter from "./PrivacyCenter.vue";
 
 export default {
   name: "PersonalCabinet",
-  components: { CabinetAuthCard, CopilotAssistant },
+  components: { CabinetAuthCard, CopilotAssistant, PrivacyCenter },
   props: {
     api: { type: Object, required: true },
     prefillEmail: { type: String, default: "" },
