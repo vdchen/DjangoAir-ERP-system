@@ -35,30 +35,29 @@ class RequestCorrelationAndMetricsMiddleware:
 
         try:
             response = self.get_response(request)
-        finally:
             duration = time.perf_counter() - start
+            response["X-Request-ID"] = req_id
+
+            endpoint = _normalize_endpoint(request.path)
+            if not endpoint.endswith("/metrics"):
+                HTTP_REQUESTS_TOTAL.labels(
+                    method=request.method,
+                    endpoint=endpoint,
+                    status=str(response.status_code),
+                ).inc()
+                HTTP_REQUEST_DURATION_SECONDS.labels(
+                    method=request.method,
+                    endpoint=endpoint,
+                ).observe(duration)
+
+                logger.info(
+                    "%s %s -> %s (%.1fms)",
+                    request.method,
+                    request.path,
+                    response.status_code,
+                    duration * 1000,
+                )
+
+            return response
+        finally:
             request_id_var.reset(token)
-
-        response["X-Request-ID"] = req_id
-
-        endpoint = _normalize_endpoint(request.path)
-        if not endpoint.endswith("/metrics"):
-            HTTP_REQUESTS_TOTAL.labels(
-                method=request.method,
-                endpoint=endpoint,
-                status=str(response.status_code),
-            ).inc()
-            HTTP_REQUEST_DURATION_SECONDS.labels(
-                method=request.method,
-                endpoint=endpoint,
-            ).observe(duration)
-
-            logger.info(
-                "%s %s -> %s (%.1fms)",
-                request.method,
-                request.path,
-                response.status_code,
-                duration * 1000,
-            )
-
-        return response

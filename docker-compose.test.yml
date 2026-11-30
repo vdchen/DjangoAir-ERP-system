@@ -1,6 +1,8 @@
 # Isolated test environment override: ephemeral tmpfs DB/Redis and config.settings.test
 services:
   postgres:
+    env_file: !override
+      - ${ENV_FILE:-.env.test.example}
     environment:
       POSTGRES_DB: djangoair_test
       POSTGRES_USER: djangoair_test
@@ -16,7 +18,7 @@ services:
     profiles: ["disabled"]
 
   backend:
-    env_file:
+    env_file: !override
       - ${ENV_FILE:-.env.test.example}
     environment:
       APP_ENV: test

@@ -77,3 +77,10 @@ def test_http_index_and_events_endpoints():
     assert get_resp.status_code == 200
     assert any(ev.get("event") == "flight.delayed" for ev in get_resp.get_json()["events"])
 
+
+def test_mock_event_injection_blocked_in_prod(monkeypatch):
+    monkeypatch.setenv("APP_ENV", "prod")
+    client = app.test_client()
+    resp = client.post("/mobile-mock/events", json={"event": "spoofed"})
+    assert resp.status_code == 403
+

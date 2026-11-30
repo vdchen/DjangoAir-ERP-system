@@ -8,6 +8,7 @@ class WebhookSubscriptionSerializer(serializers.ModelSerializer):
         model = WebhookSubscription
         fields = ["id", "name", "target_url", "secret", "events", "is_active", "created_at"]
         read_only_fields = ["id", "created_at"]
+        extra_kwargs = {"secret": {"write_only": True}}
 
 
 class WebhookDeliverySerializer(serializers.ModelSerializer):

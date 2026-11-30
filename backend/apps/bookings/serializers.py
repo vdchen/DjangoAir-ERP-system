@@ -5,7 +5,7 @@ from rest_framework import serializers
 from apps.fleet.serializers import AirportSerializer, SeatTypeSerializer
 from apps.flights.serializers import OptionSerializer
 
-from .models import Booking, Discount, Passenger, Ticket, TicketOption
+from .models import Booking, Passenger, Ticket, TicketOption
 
 
 class PassengerInputSerializer(serializers.Serializer):
@@ -72,12 +72,6 @@ class TicketSerializer(serializers.ModelSerializer):
             "boarded_at",
             "ticket_options",
         ]
-
-
-class DiscountSerializer(serializers.ModelSerializer):
-    class Meta:
-        model = Discount
-        fields = ["id", "code", "discount_type", "value", "valid_from", "valid_until", "is_active"]
 
 
 class BookingSerializer(serializers.ModelSerializer):

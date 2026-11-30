@@ -21,17 +21,17 @@ from .models import (
 )
 
 
-def _allocate_seat_number(flight: Flight, seat_type: SeatType, offset: int) -> str:
+def _next_available_seat(seat_type: SeatType, occupied: set[str]) -> str:
     prefix = seat_type.code[:1].upper()
-    existing_count = (
-        Ticket.objects.filter(flight=flight, seat_type=seat_type)
-        .exclude(status=TicketStatus.CANCELLED)
-        .count()
-    )
-    index = existing_count + offset
-    row = (index // 6) + 1
-    col = "ABCDEF"[index % 6]
-    return f"{prefix}{row}{col}"
+    index = 0
+    while True:
+        row = (index // 6) + 1
+        col = "ABCDEF"[index % 6]
+        candidate = f"{prefix}{row}{col}"
+        if candidate not in occupied:
+            occupied.add(candidate)
+            return candidate
+        index += 1
 
 
 @transaction.atomic
@@ -118,7 +118,13 @@ def create_booking(
         status=BookingStatus.RESERVED,
     )
 
-    for idx, pdata in enumerate(passengers_data):
+    occupied_seats = set(
+        Ticket.objects.filter(flight=flight, seat_type=seat_config.seat_type)
+        .exclude(status=TicketStatus.CANCELLED)
+        .values_list("seat_number", flat=True)
+    )
+
+    for pdata in passengers_data:
         passenger = Passenger.objects.create(
             first_name=pdata["first_name"],
             last_name=pdata["last_name"],
@@ -126,7 +132,7 @@ def create_booking(
             date_of_birth=pdata.get("date_of_birth"),
         )
         options_sum = sum((opt.price for opt in selected_options), Decimal("0.00"))
-        seat_number = _allocate_seat_number(flight, seat_config.seat_type, idx)
+        seat_number = _next_available_seat(seat_config.seat_type, occupied_seats)
         ticket = Ticket.objects.create(
             booking=booking,
             flight=flight,

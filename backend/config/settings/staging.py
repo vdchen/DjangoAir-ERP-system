@@ -1,10 +1,21 @@
 import os
 
+from django.core.exceptions import ImproperlyConfigured
+
 from .base import *  # noqa: F401, F403
-from .base import LOGGING
+from .base import LOGGING, SECRET_KEY
 
 APP_ENV = "staging"
 DEBUG = False
+
+if os.environ.get("DJANGO_SETTINGS_MODULE") == "config.settings.staging" and (
+    not SECRET_KEY
+    or len(SECRET_KEY) < 32
+    or SECRET_KEY.startswith(("djangoair-insecure", "CHANGE_ME_"))
+):
+    raise ImproperlyConfigured(
+        "DJANGO_SECRET_KEY must be set to a strong (>=32 char) non-default value in staging."
+    )
 
 # Redis-backed cache matching production topology
 CACHES = {
