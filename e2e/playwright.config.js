@@ -9,6 +9,9 @@ module.exports = defineConfig({
   use: {
     baseURL: process.env.BASE_URL || "http://localhost:8080",
     headless: true,
+    launchOptions: {
+      args: ["--disable-dev-shm-usage"],
+    },
     screenshot: "only-on-failure",
     trace: "retain-on-failure",
   },

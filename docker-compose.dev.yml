@@ -31,6 +31,15 @@ services:
     volumes:
       - ./backend:/app
 
+  celery_beat:
+    env_file:
+      - ${ENV_FILE:-.env.dev.example}
+    environment:
+      APP_ENV: dev
+      DJANGO_SETTINGS_MODULE: config.settings.dev
+    volumes:
+      - ./backend:/app
+
   mobile_ws:
     volumes:
       - ./services/mobile_ws:/app

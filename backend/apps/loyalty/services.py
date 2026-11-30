@@ -77,6 +77,8 @@ def redeem_miles_for_booking(
     account.miles_balance -= miles_to_redeem
     account.save(update_fields=["miles_balance", "updated_at"])
 
+    from apps.integrations.metrics import LOYALTY_MILES_TOTAL
+
     MilesTransaction.objects.create(
         account=account,
         tx_type=MilesTransactionType.REDEMPTION,
@@ -84,6 +86,7 @@ def redeem_miles_for_booking(
         booking=booking,
         description=f"Redeemed {miles_to_redeem:,} miles (${discount_value}) on {booking.booking_reference}",
     )
+    LOYALTY_MILES_TOTAL.labels(tx_type=MilesTransactionType.REDEMPTION).inc(miles_to_redeem)
     return discount_value
 
 
@@ -111,6 +114,8 @@ def accrue_miles_for_paid_booking(booking: Booking) -> int:
     account.sync_tier()
     account.save(update_fields=["miles_balance", "lifetime_miles", "tier", "updated_at"])
 
+    from apps.integrations.metrics import LOYALTY_MILES_TOTAL
+
     MilesTransaction.objects.create(
         account=account,
         tx_type=MilesTransactionType.ACCRUAL,
@@ -118,4 +123,5 @@ def accrue_miles_for_paid_booking(booking: Booking) -> int:
         booking=booking,
         description=f"Earned {earned_miles:,} miles ({multiplier}x {account.tier}) for {booking.booking_reference}",
     )
+    LOYALTY_MILES_TOTAL.labels(tx_type=MilesTransactionType.ACCRUAL).inc(earned_miles)
     return earned_miles

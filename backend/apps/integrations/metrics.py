@@ -19,6 +19,11 @@ BOOKINGS_CREATED_TOTAL = Counter(
     "Total flight bookings created",
 )
 
+BOOKINGS_EXPIRED_TOTAL = Counter(
+    "djangoair_bookings_expired_total",
+    "Total unpaid RESERVED bookings auto-expired by Celery Beat",
+)
+
 PAYMENTS_TOTAL = Counter(
     "djangoair_payments_total",
     "Total payment attempts by provider and status",
@@ -29,6 +34,24 @@ OUTBOX_EVENTS_TOTAL = Counter(
     "djangoair_outbox_events_total",
     "Transactional outbox events by event type and final status",
     ["event_type", "status"],
+)
+
+COPILOT_REQUESTS_TOTAL = Counter(
+    "djangoair_copilot_requests_total",
+    "AI Copilot assist requests by provider, intent, and grounding pass state",
+    ["provider", "intent", "grounding_passed"],
+)
+
+LOYALTY_MILES_TOTAL = Counter(
+    "djangoair_loyalty_miles_total",
+    "Loyalty miles accrued or redeemed by transaction type",
+    ["tx_type"],
+)
+
+GDPR_REQUESTS_TOTAL = Counter(
+    "djangoair_gdpr_requests_total",
+    "Completed GDPR data subject requests by type",
+    ["request_type"],
 )
 
 

@@ -62,6 +62,7 @@ class PrivacyDataExportView(APIView):
     """GDPR Article 15/20 Right of Access & Data Portability JSON export."""
 
     permission_classes = [IsAuthenticated]
+    throttle_scope = "privacy"
 
     def get(self, request):
         bundle, dsar = export_user_personal_data(request.user)
@@ -80,6 +81,7 @@ class PrivacyErasureView(APIView):
     """GDPR Article 17 Right to Erasure via irreversible, accounting-safe PII anonymization."""
 
     permission_classes = [IsAuthenticated]
+    throttle_scope = "privacy"
 
     def post(self, request):
         serializer = ErasureRequestInputSerializer(data=request.data)

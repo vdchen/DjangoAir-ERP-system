@@ -715,6 +715,14 @@ def run_copilot_assist(
         proposal.provider = effective_provider
         proposal.save(update_fields=["rationale", "provider"])
 
+    from apps.integrations.metrics import COPILOT_REQUESTS_TOTAL
+
+    COPILOT_REQUESTS_TOTAL.labels(
+        provider=effective_provider,
+        intent=final_structured.intent,
+        grounding_passed=str(audit.passed).lower(),
+    ).inc()
+
     return {
         "provider": effective_provider,
         "intent": final_structured.intent,

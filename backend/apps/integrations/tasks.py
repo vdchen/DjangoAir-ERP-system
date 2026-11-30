@@ -96,15 +96,50 @@ def relay_outbox_event(outbox_id: str) -> dict:
         outbox.status = OutboxStatus.PUBLISHED
         outbox.published_at = timezone.now()
         outbox.last_error = ""
-        outbox.save(update_fields=["status", "attempts", "published_at", "last_error"])
+        outbox.next_retry_at = None
+        outbox.save(
+            update_fields=["status", "attempts", "published_at", "last_error", "next_retry_at"]
+        )
         OUTBOX_EVENTS_TOTAL.labels(event_type=outbox.event_type, status=OutboxStatus.PUBLISHED).inc()
         return {"status": "published", "outbox_id": str(outbox.id), "webhooks": wh_result}
 
     outbox.last_error = "; ".join(errors)
     if outbox.attempts >= outbox.max_attempts:
         outbox.status = OutboxStatus.DEAD_LETTER
+        outbox.next_retry_at = None
         OUTBOX_EVENTS_TOTAL.labels(
             event_type=outbox.event_type, status=OutboxStatus.DEAD_LETTER
         ).inc()
-    outbox.save(update_fields=["status", "attempts", "last_error"])
+    else:
+        from datetime import timedelta
+
+        backoff_seconds = min(30 * (2 ** max(outbox.attempts - 1, 0)), 3600)
+        outbox.next_retry_at = timezone.now() + timedelta(seconds=backoff_seconds)
+    outbox.save(update_fields=["status", "attempts", "last_error", "next_retry_at"])
     return {"status": outbox.status, "outbox_id": str(outbox.id), "error": outbox.last_error}
+
+
+@shared_task(name="integrations.retry_failed_outbox_events")
+def retry_failed_outbox_events(batch_size: int = 50) -> dict:
+    """Celery Beat task retrying PENDING failed outbox webhook deliveries once backoff elapses."""
+    now = timezone.now()
+    due_events = list(
+        OutboxEvent.objects.filter(
+            status=OutboxStatus.PENDING,
+            attempts__gt=0,
+            next_retry_at__isnull=False,
+            next_retry_at__lte=now,
+        )
+        .order_by("next_retry_at")[:batch_size]
+    )
+    retried = 0
+    published = 0
+    dead_lettered = 0
+    for event in due_events:
+        res = relay_outbox_event(str(event.id))
+        retried += 1
+        if res.get("status") == "published":
+            published += 1
+        elif res.get("status") == OutboxStatus.DEAD_LETTER:
+            dead_lettered += 1
+    return {"retried": retried, "published": published, "dead_lettered": dead_lettered}

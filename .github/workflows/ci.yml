@@ -70,6 +70,9 @@ jobs:
           POSTGRES_PORT: 5432
           REDIS_URL: redis://127.0.0.1:6379/0
         run: python manage.py makemigrations --check --dry-run
+      - name: Check zero-downtime Django migration safety
+        working-directory: backend
+        run: python scripts/check_migrations_safe.py
       - name: Django production deployment security check
         working-directory: backend
         env:

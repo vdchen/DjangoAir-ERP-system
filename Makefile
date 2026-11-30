@@ -61,3 +61,15 @@ e2e:
 
 benchmark:
 	python3 loadtest/benchmark.py --requests 200 --concurrency 16
+
+check-migrations:
+	python3 backend/scripts/check_migrations_safe.py
+
+evals:
+	docker compose run --rm -e DJANGO_SETTINGS_MODULE=config.settings.test backend python manage.py run_copilot_evals
+
+up-observability:
+	docker compose -f docker-compose.yml -f docker-compose.dev.yml --profile observability up -d
+
+backup-db:
+	./scripts/backup_postgres.sh
