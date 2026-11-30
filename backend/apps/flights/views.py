@@ -1,8 +1,10 @@
+import uuid
 from decimal import Decimal
 
 from django.db import transaction
 from django.utils.dateparse import parse_date
 from rest_framework import generics, status
+from rest_framework.exceptions import ValidationError
 from rest_framework.permissions import AllowAny
 from rest_framework.response import Response
 from rest_framework.views import APIView
@@ -33,7 +35,13 @@ class FlightSearchView(generics.ListAPIView):
             if len(destination) <= 8:
                 qs = qs.filter(destination__code__iexact=destination)
             else:
-                qs = qs.filter(destination__id=destination)
+                try:
+                    dest_uuid = uuid.UUID(destination)
+                except ValueError as exc:
+                    raise ValidationError(
+                        {"destination": "Destination must be an airport code or valid UUID."}
+                    ) from exc
+                qs = qs.filter(destination__id=dest_uuid)
 
         date_str = self.request.query_params.get("date", "").strip()
         if date_str:
@@ -44,7 +52,13 @@ class FlightSearchView(generics.ListAPIView):
         return qs
 
     def list(self, request, *args, **kwargs):
-        passengers = int(request.query_params.get("passengers", 1) or 1)
+        raw_passengers = request.query_params.get("passengers", "1")
+        try:
+            passengers = int(raw_passengers or 1)
+        except (TypeError, ValueError) as exc:
+            raise ValidationError({"passengers": "Passengers must be a positive integer."}) from exc
+        if passengers < 1:
+            raise ValidationError({"passengers": "Passengers must be at least 1."})
         queryset = Flight.attach_booked_counts(list(self.get_queryset()))
         filtered = [f for f in queryset if f.total_available_seats() >= passengers]
         default_opts = list(Option.objects.filter(is_active=True))
@@ -149,11 +163,15 @@ class StaffFlightCancelView(APIView):
             booking.status = BookingStatus.CANCELLED
             booking.save(update_fields=["status"])
 
-            send_flight_cancellation_email.delay(
-                recipient=booking.contact_email,
-                flight_number=flight.flight_number,
-                booking_reference=booking.booking_reference,
-                refund_amount=str(refund_amount),
+            transaction.on_commit(
+                lambda recipient=booking.contact_email, fnum=flight.flight_number, ref=booking.booking_reference, amt=str(refund_amount): (
+                    send_flight_cancellation_email.delay(
+                        recipient=recipient,
+                        flight_number=fnum,
+                        booking_reference=ref,
+                        refund_amount=amt,
+                    )
+                )
             )
 
         publish_domain_event(

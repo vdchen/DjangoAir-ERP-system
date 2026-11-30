@@ -49,6 +49,16 @@ class PaymentChargeView(APIView):
 
         payment_method = data["payment_method"]
         if payment_method == "BALANCE":
+            if not request.user or not request.user.is_authenticated:
+                return Response(
+                    {"detail": "Authentication is required to pay using Personal Cabinet balance."},
+                    status=status.HTTP_401_UNAUTHORIZED,
+                )
+            if request.user.id != booking.user_id:
+                return Response(
+                    {"detail": "You can only use your own Personal Cabinet balance."},
+                    status=status.HTTP_403_FORBIDDEN,
+                )
             profile, _ = CustomerProfile.objects.get_or_create(user=booking.user)
             try:
                 profile.debit(booking.total_amount)
@@ -107,11 +117,15 @@ class PaymentChargeView(APIView):
             booking.user.set_password(generated_password)
             booking.user.save(update_fields=["password"])
 
-        # Enqueue confirmation email with tickets, invoice/bill, and Personal Cabinet credentials
-        send_booking_confirmation_email.delay(
-            booking_id=str(booking.id),
-            generated_password=generated_password,
-            invoice_number=payment.invoice_number,
+        # Enqueue confirmation email only after transaction commits so workers see committed PAID state
+        booking_id_str = str(booking.id)
+        invoice_num = payment.invoice_number
+        transaction.on_commit(
+            lambda: send_booking_confirmation_email.delay(
+                booking_id=booking_id_str,
+                generated_password=generated_password,
+                invoice_number=invoice_num,
+            )
         )
 
         # Reload booking for response & domain events

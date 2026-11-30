@@ -1,6 +1,8 @@
 # Development override: bind-mounted code, local DB/Redis inspection ports, Mailpit inbox
 services:
   postgres:
+    env_file: !override
+      - ${ENV_FILE:-.env.dev.example}
     ports:
       - "5432:5432"
 
@@ -9,7 +11,7 @@ services:
       - "6379:6379"
 
   backend:
-    env_file:
+    env_file: !override
       - ${ENV_FILE:-.env.dev.example}
     environment:
       APP_ENV: dev
@@ -23,7 +25,7 @@ services:
       python manage.py runserver 0.0.0.0:8000"
 
   celery_worker:
-    env_file:
+    env_file: !override
       - ${ENV_FILE:-.env.dev.example}
     environment:
       APP_ENV: dev
@@ -32,9 +34,13 @@ services:
       - ./backend:/app
 
   mobile_ws:
+    env_file: !override
+      - ${ENV_FILE:-.env.dev.example}
     volumes:
       - ./services/mobile_ws:/app
 
   webhook_mock:
+    env_file: !override
+      - ${ENV_FILE:-.env.dev.example}
     volumes:
       - ./services/webhook_mock:/app

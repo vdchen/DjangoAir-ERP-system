@@ -89,6 +89,8 @@ def authenticate_or_link_google_user(identity: GoogleIdentity) -> tuple[User, bo
         user = existing_link.user
         if not user.is_active:
             raise AuthenticationFailed("Account is disabled.")
+        if user.role != UserRole.CUSTOMER or user.is_staff or user.is_superuser:
+            raise AuthenticationFailed("Google sign-in is only available for customer accounts.")
         return user, False
 
     user = User.objects.filter(email=identity.email).first()
@@ -105,8 +107,9 @@ def authenticate_or_link_google_user(identity: GoogleIdentity) -> tuple[User, bo
     else:
         if not user.is_active:
             raise AuthenticationFailed("Account is disabled.")
-        if user.role == UserRole.CUSTOMER:
-            CustomerProfile.objects.get_or_create(user=user)
+        if user.role != UserRole.CUSTOMER or user.is_staff or user.is_superuser:
+            raise AuthenticationFailed("Google sign-in is only available for customer accounts.")
+        CustomerProfile.objects.get_or_create(user=user)
 
     SocialAccount.objects.update_or_create(
         provider=SocialProvider.GOOGLE,

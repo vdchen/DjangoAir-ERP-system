@@ -96,7 +96,7 @@ def test_gate_checkin_supervisor_hierarchy_and_operations(api_client, auth_clien
 
 @pytest.mark.django_db
 def test_supervisor_create_and_cancel_flight_refunds_balance(
-    api_client, auth_client, users, flight_setup
+    api_client, auth_client, users, flight_setup, django_capture_on_commit_callbacks
 ):
     sup_client = auth_client(users["supervisor"])
     dep = timezone.now() + timedelta(days=4)
@@ -123,7 +123,8 @@ def test_supervisor_create_and_cancel_flight_refunds_balance(
     booking = _create_paid_booking(api_client, flight_setup, customer_email="customer@test.local")
     assert booking["status"] == BookingStatus.PAID
 
-    cancel_resp = sup_client.post(f"/api/v1/staff/flights/{flight_setup['flight'].id}/cancel/")
+    with django_capture_on_commit_callbacks(execute=True):
+        cancel_resp = sup_client.post(f"/api/v1/staff/flights/{flight_setup['flight'].id}/cancel/")
     assert cancel_resp.status_code == 200
     assert cancel_resp.data["flight"]["status"] == FlightStatus.CANCELLED
     assert cancel_resp.data["refunded_bookings"] == 1

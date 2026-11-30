@@ -26,7 +26,8 @@ npm-debug.log*
 
 # Environment & IDE
 .env
-.env.local
+.env.*
+!.env*.example
 .vscode/
 .idea/
 .DS_Store

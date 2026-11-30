@@ -107,4 +107,15 @@ def relay_outbox_event(outbox_id: str) -> dict:
             event_type=outbox.event_type, status=OutboxStatus.DEAD_LETTER
         ).inc()
     outbox.save(update_fields=["status", "attempts", "last_error"])
+
+    if (
+        outbox.status == OutboxStatus.PENDING
+        and not getattr(settings, "CELERY_TASK_ALWAYS_EAGER", False)
+    ):
+        countdown = min((2**outbox.attempts) * 5, 300)
+        try:
+            relay_outbox_event.apply_async(args=[str(outbox.id)], countdown=countdown)
+        except Exception as exc:
+            logger.debug("Could not schedule outbox retry for %s: %s", outbox.id, exc)
+
     return {"status": outbox.status, "outbox_id": str(outbox.id), "error": outbox.last_error}

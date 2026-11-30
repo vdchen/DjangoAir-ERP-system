@@ -15,12 +15,15 @@ from flask_socketio import SocketIO, emit, join_room, leave_room  # noqa: E402
 logging.basicConfig(level=logging.INFO)
 logger = logging.getLogger("mobile_ws")
 
+APP_ENV = os.environ.get("APP_ENV", "dev")
 REDIS_URL = os.environ.get("REDIS_URL", "redis://redis:6379/0")
 REDIS_EVENTS_CHANNEL = os.environ.get("REDIS_EVENTS_CHANNEL", "djangoair:events")
+_raw_cors = os.environ.get("CORS_ALLOWED_ORIGINS", "").strip()
+CORS_ORIGINS = [o.strip() for o in _raw_cors.split(",") if o.strip()] if _raw_cors else ("*" if APP_ENV != "prod" else [])
 
 app = Flask(__name__)
 app.config["SECRET_KEY"] = os.environ.get("FLASK_SECRET_KEY", "mobile-ws-dev-secret")
-socketio = SocketIO(app, cors_allowed_origins="*", async_mode=ASYNC_MODE, manage_session=False)
+socketio = SocketIO(app, cors_allowed_origins=CORS_ORIGINS, async_mode=ASYNC_MODE, manage_session=False)
 
 recent_events: list[dict] = []
 MAX_EVENTS = 50
@@ -87,6 +90,8 @@ def health():
 def mock_events():
     """GET recent mobile push events or POST a simulated event for testing."""
     if request.method == "POST":
+        if os.environ.get("APP_ENV", APP_ENV) == "prod":
+            return jsonify({"error": "Mock event injection is disabled in production"}), 403
         envelope = request.get_json(silent=True) or {}
         broadcast_domain_event(envelope)
         return jsonify({"broadcasted": True, "event": envelope}), 200

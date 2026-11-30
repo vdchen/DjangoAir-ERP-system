@@ -1,6 +1,8 @@
 # Production (main) override: immutable pinned GHCR images, hardened prod settings, zero dev tools
 services:
   postgres:
+    env_file: !override
+      - ${ENV_FILE:-.env.prod.example}
     restart: unless-stopped
     deploy:
       resources:
@@ -15,7 +17,8 @@ services:
 
   redis:
     restart: unless-stopped
-    command: redis-server --appendonly yes --maxmemory 256mb --maxmemory-policy allkeys-lru
+    # noeviction prevents Celery broker task queues from being silently dropped under memory pressure
+    command: redis-server --appendonly yes --maxmemory 256mb --maxmemory-policy noeviction
     deploy:
       resources:
         limits:
@@ -27,12 +30,17 @@ services:
 
   backend:
     image: ghcr.io/${GHCR_REPO:-vdchen/djangoair-erp-system}/backend:${IMAGE_TAG:-latest}
-    env_file:
+    env_file: !override
       - ${ENV_FILE:-.env.prod.example}
     environment:
       APP_ENV: prod
       DJANGO_SETTINGS_MODULE: config.settings.prod
       GUNICORN_WORKERS: ${GUNICORN_WORKERS:-4}
+    healthcheck:
+      test: ["CMD", "curl", "-fsS", "-H", "X-Forwarded-Proto: https", "-H", "Host: ${PROD_HEALTH_HOST:-djangoair.example.com}", "http://127.0.0.1:8000/api/v1/health/ready/"]
+      interval: 10s
+      timeout: 5s
+      retries: 10
     restart: unless-stopped
     deploy:
       resources:
@@ -47,7 +55,7 @@ services:
 
   celery_worker:
     image: ghcr.io/${GHCR_REPO:-vdchen/djangoair-erp-system}/backend:${IMAGE_TAG:-latest}
-    env_file:
+    env_file: !override
       - ${ENV_FILE:-.env.prod.example}
     environment:
       APP_ENV: prod
@@ -67,6 +75,8 @@ services:
 
   mobile_ws:
     image: ghcr.io/${GHCR_REPO:-vdchen/djangoair-erp-system}/mobile_ws:${IMAGE_TAG:-latest}
+    env_file: !override
+      - ${ENV_FILE:-.env.prod.example}
     restart: unless-stopped
     deploy:
       resources:
@@ -76,6 +86,8 @@ services:
 
   webhook_mock:
     image: ghcr.io/${GHCR_REPO:-vdchen/djangoair-erp-system}/webhook_mock:${IMAGE_TAG:-latest}
+    env_file: !override
+      - ${ENV_FILE:-.env.prod.example}
     restart: unless-stopped
     deploy:
       resources:
@@ -85,7 +97,7 @@ services:
 
   nginx:
     image: ghcr.io/${GHCR_REPO:-vdchen/djangoair-erp-system}/nginx:${IMAGE_TAG:-latest}
-    ports:
+    ports: !override
       - "${NGINX_PORT:-80}:80"
     restart: unless-stopped
     deploy:
