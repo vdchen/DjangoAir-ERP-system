@@ -36,6 +36,7 @@ def _ticket_queryset():
 
 class BookingCreateView(APIView):
     permission_classes = [AllowAny]
+    throttle_scope = "booking"
 
     @idempotent_endpoint
     def post(self, request):

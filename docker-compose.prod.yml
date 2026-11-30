@@ -65,6 +65,44 @@ services:
         max-size: "20m"
         max-file: "5"
 
+  celery_beat:
+    image: ghcr.io/${GHCR_REPO:-vdchen/djangoair-erp-system}/backend:${IMAGE_TAG:-latest}
+    env_file:
+      - ${ENV_FILE:-.env.prod.example}
+    environment:
+      APP_ENV: prod
+      DJANGO_SETTINGS_MODULE: config.settings.prod
+    command: celery -A config beat --loglevel=warning --schedule=/tmp/celerybeat-schedule
+    restart: unless-stopped
+    deploy:
+      resources:
+        limits:
+          cpus: "0.5"
+          memory: 256M
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
+
+  postgres_backup:
+    image: postgres:16-alpine
+    profiles: ["backups"]
+    env_file:
+      - ${ENV_FILE:-.env.prod.example}
+    environment:
+      POSTGRES_HOST: postgres
+      BACKUP_DIR: /backups
+      BACKUP_RETENTION_DAYS: ${BACKUP_RETENTION_DAYS:-14}
+    volumes:
+      - ./scripts/backup_postgres.sh:/usr/local/bin/backup_postgres.sh:ro
+      - ${BACKUP_HOST_DIR:-./backups/postgres}:/backups
+    entrypoint: ["sh", "-c", "while true; do /usr/local/bin/backup_postgres.sh; sleep 86400; done"]
+    depends_on:
+      postgres:
+        condition: service_healthy
+    restart: unless-stopped
+
   mobile_ws:
     image: ghcr.io/${GHCR_REPO:-vdchen/djangoair-erp-system}/mobile_ws:${IMAGE_TAG:-latest}
     restart: unless-stopped
@@ -87,6 +125,7 @@ services:
     image: ghcr.io/${GHCR_REPO:-vdchen/djangoair-erp-system}/nginx:${IMAGE_TAG:-latest}
     ports:
       - "${NGINX_PORT:-80}:80"
+      - "${NGINX_HTTPS_PORT:-443}:443"
     restart: unless-stopped
     deploy:
       resources:

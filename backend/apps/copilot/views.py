@@ -39,6 +39,7 @@ class CopilotAssistView(APIView):
     """Ask the AI Disruption & Rebooking Copilot a policy question or request rebooking options."""
 
     permission_classes = [IsAuthenticated]
+    throttle_scope = "copilot"
 
     def post(self, request):
         serializer = CopilotAssistInputSerializer(data=request.data)

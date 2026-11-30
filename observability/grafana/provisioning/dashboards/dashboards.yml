@@ -1,0 +1,11 @@
+apiVersion: 1
+
+providers:
+  - name: "DjangoAir ERP Dashboards"
+    orgId: 1
+    folder: "DjangoAir"
+    type: file
+    disableDeletion: false
+    editable: true
+    options:
+      path: /var/lib/grafana/dashboards
