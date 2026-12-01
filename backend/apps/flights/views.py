@@ -1,6 +1,9 @@
+import uuid
+
 from django.shortcuts import get_object_or_404
 from django.utils.dateparse import parse_date
 from rest_framework import generics, status
+from rest_framework.exceptions import ValidationError
 from rest_framework.permissions import AllowAny
 from rest_framework.response import Response
 from rest_framework.views import APIView
@@ -33,12 +36,24 @@ def _filter_scheduled_flights(
         if len(destination) <= 8:
             qs = qs.filter(destination__code__iexact=destination)
         else:
-            qs = qs.filter(destination__id=destination)
+            try:
+                dest_uuid = uuid.UUID(destination)
+            except ValueError as exc:
+                raise ValidationError(
+                    {"destination": "Destination must be an airport code or valid UUID."}
+                ) from exc
+            qs = qs.filter(destination__id=dest_uuid)
     if origin:
         if len(origin) <= 8:
             qs = qs.filter(origin__code__iexact=origin)
         else:
-            qs = qs.filter(origin__id=origin)
+            try:
+                origin_uuid = uuid.UUID(origin)
+            except ValueError as exc:
+                raise ValidationError(
+                    {"origin": "Origin must be an airport code or valid UUID."}
+                ) from exc
+            qs = qs.filter(origin__id=origin_uuid)
     if date_str:
         parsed = parse_date(date_str)
         if parsed:
@@ -61,7 +76,13 @@ class FlightSearchView(generics.ListAPIView):
         )
 
     def list(self, request, *args, **kwargs):
-        passengers = int(request.query_params.get("passengers", 1) or 1)
+        raw_passengers = request.query_params.get("passengers", "1")
+        try:
+            passengers = int(raw_passengers or 1)
+        except (TypeError, ValueError) as exc:
+            raise ValidationError({"passengers": "Passengers must be a positive integer."}) from exc
+        if passengers < 1:
+            raise ValidationError({"passengers": "Passengers must be at least 1."})
         return_date = request.query_params.get("return_date", "").strip()
         origin = request.query_params.get("origin", "").strip()
         destination = request.query_params.get("destination", "").strip()

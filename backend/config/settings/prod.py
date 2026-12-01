@@ -1,10 +1,27 @@
 import os
 
+from django.core.exceptions import ImproperlyConfigured
+
 from .base import *  # noqa: F401, F403
-from .base import LOGGING, REST_FRAMEWORK
+from .base import LOGGING, REST_FRAMEWORK, SECRET_KEY
 
 APP_ENV = "prod"
 DEBUG = False
+
+
+def validate_prod_secret_key(secret_key: str) -> None:
+    if (
+        not secret_key
+        or len(secret_key) < 32
+        or secret_key.startswith(("djangoair-insecure", "CHANGE_ME_"))
+    ):
+        raise ImproperlyConfigured(
+            "DJANGO_SECRET_KEY must be set to a strong (>=32 char) non-default value in production."
+        )
+
+
+if os.environ.get("DJANGO_SETTINGS_MODULE") == "config.settings.prod":
+    validate_prod_secret_key(SECRET_KEY)
 
 # Production Redis cache
 CACHES = {

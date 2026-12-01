@@ -105,7 +105,9 @@ def test_google_oauth_real_tokeninfo_and_mock_blocked_in_prod(api_client):
 
 
 @pytest.mark.django_db
-def test_pdf_boarding_pass_invoice_and_email_attachments(api_client, auth_client, users, flight_setup):
+def test_pdf_boarding_pass_invoice_and_email_attachments(
+    api_client, auth_client, users, flight_setup, django_capture_on_commit_callbacks
+):
     cust_client = auth_client(users["customer"])
     booking_resp = cust_client.post(
         "/api/v1/bookings/",
@@ -123,18 +125,19 @@ def test_pdf_boarding_pass_invoice_and_email_attachments(api_client, auth_client
     ref = booking_resp.data["booking_reference"]
     ticket_code = booking_resp.data["tickets"][0]["ticket_code"]
 
-    pay_resp = cust_client.post(
-        "/api/v1/payments/charge/",
-        {
-            "booking_reference": ref,
-            "payment_method": "CARD",
-            "card_number": "4242424242424242",
-            "exp_month": 12,
-            "exp_year": 2030,
-            "cvv": "424",
-        },
-        format="json",
-    )
+    with django_capture_on_commit_callbacks(execute=True):
+        pay_resp = cust_client.post(
+            "/api/v1/payments/charge/",
+            {
+                "booking_reference": ref,
+                "payment_method": "CARD",
+                "card_number": "4242424242424242",
+                "exp_month": 12,
+                "exp_year": 2030,
+                "cvv": "424",
+            },
+            format="json",
+        )
     assert pay_resp.status_code == 200
     payment_id = pay_resp.data["payment"]["id"]
 

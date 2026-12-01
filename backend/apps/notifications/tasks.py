@@ -76,6 +76,9 @@ def send_booking_confirmation_email(
         "Your QR Boarding Pass(es) and itemized Invoice PDF are attached to this email."
     )
     body = "\n".join(lines)
+    redacted_preview = (
+        body.replace(generated_password, "[REDACTED]") if generated_password else body
+    )[:1000]
     subject = f"DjangoAir Tickets & Bill — Booking {booking.booking_reference}"
 
     try:
@@ -102,7 +105,7 @@ def send_booking_confirmation_email(
             recipient=booking.contact_email,
             subject=subject,
             template_type="BOOKING_CONFIRMATION",
-            body_preview=body[:1000],
+            body_preview=redacted_preview,
             status=EmailLog.Status.SENT,
         )
         return {"status": "sent", "recipient": booking.contact_email}
@@ -112,7 +115,7 @@ def send_booking_confirmation_email(
             recipient=booking.contact_email,
             subject=subject,
             template_type="BOOKING_CONFIRMATION",
-            body_preview=body[:1000],
+            body_preview=redacted_preview,
             status=EmailLog.Status.FAILED,
             error_message=str(exc),
         )

@@ -1,6 +1,8 @@
 # Staging pre-production override: GHCR staging images, production-like settings, limits & restarts
 services:
   postgres:
+    env_file: !override
+      - ${ENV_FILE:-.env.staging.example}
     restart: unless-stopped
     logging:
       driver: json-file
@@ -16,11 +18,16 @@ services:
 
   backend:
     image: ghcr.io/${GHCR_REPO:-vdchen/djangoair-erp-system}/backend:${IMAGE_TAG:-staging}
-    env_file:
+    env_file: !override
       - ${ENV_FILE:-.env.staging.example}
     environment:
       APP_ENV: staging
       DJANGO_SETTINGS_MODULE: config.settings.staging
+    healthcheck:
+      test: ["CMD", "curl", "-fsS", "-H", "X-Forwarded-Proto: https", "-H", "Host: localhost", "http://127.0.0.1:8000/api/v1/health/ready/"]
+      interval: 10s
+      timeout: 5s
+      retries: 10
     restart: unless-stopped
     deploy:
       resources:
@@ -35,7 +42,7 @@ services:
 
   celery_worker:
     image: ghcr.io/${GHCR_REPO:-vdchen/djangoair-erp-system}/backend:${IMAGE_TAG:-staging}
-    env_file:
+    env_file: !override
       - ${ENV_FILE:-.env.staging.example}
     environment:
       APP_ENV: staging
@@ -49,6 +56,8 @@ services:
 
   mobile_ws:
     image: ghcr.io/${GHCR_REPO:-vdchen/djangoair-erp-system}/mobile_ws:${IMAGE_TAG:-staging}
+    env_file: !override
+      - ${ENV_FILE:-.env.staging.example}
     restart: unless-stopped
     deploy:
       resources:
@@ -58,6 +67,8 @@ services:
 
   webhook_mock:
     image: ghcr.io/${GHCR_REPO:-vdchen/djangoair-erp-system}/webhook_mock:${IMAGE_TAG:-staging}
+    env_file: !override
+      - ${ENV_FILE:-.env.staging.example}
     restart: unless-stopped
     deploy:
       resources:

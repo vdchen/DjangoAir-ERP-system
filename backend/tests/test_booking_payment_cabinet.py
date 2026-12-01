@@ -11,7 +11,9 @@ from apps.payments.models import PaymentStatus
 
 
 @pytest.mark.django_db
-def test_customer_search_booking_emulated_payment_email_and_cabinet(api_client, flight_setup):
+def test_customer_search_booking_emulated_payment_email_and_cabinet(
+    api_client, flight_setup, django_capture_on_commit_callbacks
+):
     flight = flight_setup["flight"]
     eco = flight_setup["eco"]
     lunch = flight_setup["lunch"]
@@ -77,19 +79,20 @@ def test_customer_search_booking_emulated_payment_email_and_cabinet(api_client, 
     assert declined.status_code == 402
     assert declined.data["payment"]["status"] == PaymentStatus.FAILED
 
-    # 5. Approved card succeeds, sends confirmation email with cabinet password
-    paid = api_client.post(
-        "/api/v1/payments/charge/",
-        {
-            "booking_reference": ref,
-            "payment_method": "CARD",
-            "card_number": "4242424242424242",
-            "exp_month": 12,
-            "exp_year": 2030,
-            "cvv": "123",
-        },
-        format="json",
-    )
+    # 5. Approved card succeeds, sends confirmation email with cabinet password on commit
+    with django_capture_on_commit_callbacks(execute=True):
+        paid = api_client.post(
+            "/api/v1/payments/charge/",
+            {
+                "booking_reference": ref,
+                "payment_method": "CARD",
+                "card_number": "4242424242424242",
+                "exp_month": 12,
+                "exp_year": 2030,
+                "cvv": "123",
+            },
+            format="json",
+        )
     assert paid.status_code == 200
     assert paid.data["booking"]["status"] == BookingStatus.PAID
     assert paid.data["payment"]["status"] == PaymentStatus.SUCCEEDED

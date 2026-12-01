@@ -1,6 +1,7 @@
 import re
 import secrets
 from dataclasses import dataclass
+from datetime import UTC, datetime
 from decimal import Decimal
 from typing import Protocol
 
@@ -65,7 +66,10 @@ class EmulatedGatewayProvider:
                 failure_reason="Invalid card number length.",
             )
 
-        if not (1 <= int(exp_month) <= 12) or int(exp_year) < 2025:
+        now = datetime.now(UTC)
+        month = int(exp_month)
+        year = int(exp_year)
+        if not (1 <= month <= 12) or (year, month) < (now.year, now.month):
             return GatewayResult(
                 success=False,
                 transaction_id=tx_id,

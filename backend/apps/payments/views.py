@@ -41,6 +41,7 @@ class PaymentChargeView(APIView):
                 cvv=data["cvv"],
                 cardholder_name=data["cardholder_name"],
                 idempotency_key=request.headers.get("Idempotency-Key"),
+                authenticated_user=request.user if request.user.is_authenticated else None,
             )
         except PaymentProcessingError as exc:
             body: dict = {"detail": exc.detail}

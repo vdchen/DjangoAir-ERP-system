@@ -258,9 +258,24 @@ def test_booking_payment_checkin_gate_negative_guards(api_client, auth_client, u
         )
         assert r.status_code == 402
 
-    # Insufficient balance payment rejected
+    # Unauthenticated and non-owner balance payments are rejected (401 / 403)
     CustomerProfile.objects.filter(user=users["customer"]).update(balance=Decimal("10.00"))
-    bal_fail = api_client.post(
+    unauth_bal = api_client.post(
+        "/api/v1/payments/charge/",
+        {"booking_reference": ref, "payment_method": "BALANCE"},
+        format="json",
+    )
+    assert unauth_bal.status_code == 401
+
+    other_bal = auth_client(users["gate"]).post(
+        "/api/v1/payments/charge/",
+        {"booking_reference": ref, "payment_method": "BALANCE"},
+        format="json",
+    )
+    assert other_bal.status_code == 403
+
+    # Authenticated owner with insufficient balance is rejected with 402
+    bal_fail = auth_client(users["customer"]).post(
         "/api/v1/payments/charge/",
         {"booking_reference": ref, "payment_method": "BALANCE"},
         format="json",

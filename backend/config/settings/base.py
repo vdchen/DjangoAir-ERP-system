@@ -203,9 +203,8 @@ WEBHOOK_MOCK_URL = os.environ.get(
 )
 WEBHOOK_TIMEOUT_SECONDS = int(os.environ.get("WEBHOOK_TIMEOUT_SECONDS", "5"))
 
-# Google OAuth2 Social Login (Optional #2)
+# Google OAuth2 Social Login (ID token verification only requires client ID audience)
 GOOGLE_OAUTH_CLIENT_ID = os.environ.get("GOOGLE_OAUTH_CLIENT_ID", "")
-GOOGLE_OAUTH_CLIENT_SECRET = os.environ.get("GOOGLE_OAUTH_CLIENT_SECRET", "")
 GOOGLE_OAUTH_DEV_MOCK_ENABLED = os.environ.get("GOOGLE_OAUTH_DEV_MOCK_ENABLED", "0") == "1"
 
 # Pluggable Payment Gateway Provider ("emulated" | "stripe")

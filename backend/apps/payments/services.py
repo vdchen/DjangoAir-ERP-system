@@ -120,6 +120,7 @@ def charge_booking_payment(
     cardholder_name: str = "",
     idempotency_key: str | None = None,
     provider: PaymentProvider | None = None,
+    authenticated_user=None,
 ) -> PaymentChargeResult:
     """Atomically charge a RESERVED booking via cabinet balance or the active PaymentProvider."""
     booking = get_object_or_404(
@@ -136,6 +137,16 @@ def charge_booking_payment(
         )
 
     if payment_method == "BALANCE":
+        if authenticated_user is None or not getattr(authenticated_user, "is_authenticated", False):
+            raise PaymentProcessingError(
+                "Authentication is required to pay with cabinet balance.",
+                status_code=status.HTTP_401_UNAUTHORIZED,
+            )
+        if booking.user_id != authenticated_user.id:
+            raise PaymentProcessingError(
+                "You can only use cabinet balance to pay for your own booking.",
+                status_code=status.HTTP_403_FORBIDDEN,
+            )
         profile, _ = CustomerProfile.objects.get_or_create(user=booking.user)
         try:
             profile.debit(booking.total_amount)

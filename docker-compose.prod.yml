@@ -3,7 +3,7 @@
 # and can be raised via .env.prod on 4 GB+ hosts.
 services:
   postgres:
-    env_file:
+    env_file: !override
       - ${ENV_FILE:-.env.prod.example}
     restart: unless-stopped
     deploy:
@@ -19,7 +19,8 @@ services:
 
   redis:
     restart: unless-stopped
-    command: redis-server --appendonly yes --maxmemory ${REDIS_MAXMEMORY:-96mb} --maxmemory-policy allkeys-lru
+    # noeviction prevents Celery broker task queues from being silently dropped under memory pressure
+    command: redis-server --appendonly yes --maxmemory ${REDIS_MAXMEMORY:-96mb} --maxmemory-policy noeviction
     deploy:
       resources:
         limits:
@@ -31,12 +32,17 @@ services:
 
   backend:
     image: ghcr.io/${GHCR_REPO:-vdchen/djangoair-erp-system}/backend:${IMAGE_TAG:-latest}
-    env_file:
+    env_file: !override
       - ${ENV_FILE:-.env.prod.example}
     environment:
       APP_ENV: prod
       DJANGO_SETTINGS_MODULE: config.settings.prod
       GUNICORN_WORKERS: ${GUNICORN_WORKERS:-2}
+    healthcheck:
+      test: ["CMD", "curl", "-fsS", "-H", "X-Forwarded-Proto: https", "-H", "Host: ${DOMAIN_NAME:-localhost}", "http://127.0.0.1:8000/api/v1/health/ready/"]
+      interval: 10s
+      timeout: 5s
+      retries: 10
     restart: unless-stopped
     deploy:
       resources:
@@ -51,7 +57,7 @@ services:
 
   celery_worker:
     image: ghcr.io/${GHCR_REPO:-vdchen/djangoair-erp-system}/backend:${IMAGE_TAG:-latest}
-    env_file:
+    env_file: !override
       - ${ENV_FILE:-.env.prod.example}
     environment:
       APP_ENV: prod
@@ -114,6 +120,8 @@ services:
 
   mobile_ws:
     image: ghcr.io/${GHCR_REPO:-vdchen/djangoair-erp-system}/mobile_ws:${IMAGE_TAG:-latest}
+    env_file: !override
+      - ${ENV_FILE:-.env.prod.example}
     restart: unless-stopped
     deploy:
       resources:
@@ -123,6 +131,8 @@ services:
 
   webhook_mock:
     image: ghcr.io/${GHCR_REPO:-vdchen/djangoair-erp-system}/webhook_mock:${IMAGE_TAG:-latest}
+    env_file: !override
+      - ${ENV_FILE:-.env.prod.example}
     restart: unless-stopped
     deploy:
       resources:
