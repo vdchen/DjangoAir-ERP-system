@@ -28,4 +28,11 @@ class AirplaneSerializer(serializers.ModelSerializer):
 
     class Meta:
         model = Airplane
-        fields = ["id", "registration_number", "model_name", "total_capacity", "seat_configs"]
+        fields = [
+            "id",
+            "registration_number",
+            "model_name",
+            "total_capacity",
+            "operational_status",
+            "seat_configs",
+        ]

@@ -1,0 +1,124 @@
+from django.db import transaction
+from django.shortcuts import get_object_or_404
+from django.utils import timezone
+from rest_framework import status
+
+from apps.accounts.models import User
+from apps.fleet.models import Airplane, AirplaneOperationalStatus
+from apps.integrations.events import publish_domain_event
+
+from .models import MaintenanceLog, MaintenanceSeverity, MaintenanceStatus
+
+
+class MaintenanceActionError(Exception):
+    def __init__(self, detail: str, *, status_code: int = status.HTTP_400_BAD_REQUEST):
+        super().__init__(detail)
+        self.detail = detail
+        self.status_code = status_code
+
+
+def _sync_airplane_status_from_open_logs(airplane: Airplane) -> str:
+    """Derive and persist airplane operational_status from active IN_PROGRESS maintenance logs."""
+    open_logs = MaintenanceLog.objects.filter(
+        airplane=airplane, status=MaintenanceStatus.IN_PROGRESS
+    )
+    if open_logs.filter(severity=MaintenanceSeverity.AOG_CRITICAL).exists():
+        desired = str(AirplaneOperationalStatus.GROUNDED)
+    elif open_logs.exists():
+        desired = str(AirplaneOperationalStatus.IN_MAINTENANCE)
+    else:
+        desired = str(AirplaneOperationalStatus.ACTIVE)
+
+    if airplane.operational_status != desired:
+        airplane.operational_status = desired
+        airplane.save(update_fields=["operational_status"])
+    return desired
+
+
+@transaction.atomic
+def create_maintenance_log(
+    *,
+    airplane_id,
+    check_type: str,
+    severity: str,
+    log_status: str,
+    description: str,
+    actor: User | None = None,
+) -> MaintenanceLog:
+    """Create a MaintenanceLog and atomically update aircraft airworthiness status."""
+    airplane = get_object_or_404(Airplane.objects.select_for_update(), pk=airplane_id)
+    now = timezone.now()
+    log = MaintenanceLog.objects.create(
+        airplane=airplane,
+        check_type=check_type,
+        severity=severity,
+        status=log_status,
+        description=description,
+        logged_by=actor,
+        started_at=now,
+        completed_at=now if log_status == MaintenanceStatus.COMPLETED else None,
+    )
+    new_status = _sync_airplane_status_from_open_logs(airplane)
+    if new_status == AirplaneOperationalStatus.GROUNDED:
+        publish_domain_event(
+            "fleet.airplane_grounded",
+            {
+                "airplane_id": str(airplane.id),
+                "registration_number": airplane.registration_number,
+                "maintenance_log_id": str(log.id),
+                "severity": severity,
+            },
+        )
+    return log
+
+
+@transaction.atomic
+def complete_maintenance_log(*, log_id) -> MaintenanceLog:
+    """Complete a MaintenanceLog and restore aircraft to ACTIVE once no open logs remain."""
+    log = get_object_or_404(
+        MaintenanceLog.objects.select_for_update().select_related("airplane"),
+        pk=log_id,
+    )
+    if log.status == MaintenanceStatus.COMPLETED:
+        raise MaintenanceActionError("Maintenance log is already completed.")
+
+    log.status = MaintenanceStatus.COMPLETED
+    log.completed_at = timezone.now()
+    log.save(update_fields=["status", "completed_at"])
+
+    airplane = Airplane.objects.select_for_update().get(pk=log.airplane_id)
+    prev_status = airplane.operational_status
+    new_status = _sync_airplane_status_from_open_logs(airplane)
+    if prev_status != AirplaneOperationalStatus.ACTIVE and new_status == AirplaneOperationalStatus.ACTIVE:
+        publish_domain_event(
+            "fleet.airplane_returned_to_service",
+            {
+                "airplane_id": str(airplane.id),
+                "registration_number": airplane.registration_number,
+                "maintenance_log_id": str(log.id),
+            },
+        )
+    log.airplane = airplane
+    return log
+
+
+@transaction.atomic
+def set_airplane_operational_status(*, airplane_id, operational_status: str) -> Airplane:
+    """Allow a Supervisor to explicitly ground or return an aircraft to service."""
+    airplane = get_object_or_404(Airplane.objects.select_for_update(), pk=airplane_id)
+    airplane.operational_status = operational_status
+    airplane.save(update_fields=["operational_status"])
+    event_name = (
+        "fleet.airplane_grounded"
+        if operational_status == AirplaneOperationalStatus.GROUNDED
+        else "fleet.airplane_status_updated"
+    )
+    publish_domain_event(
+        event_name,
+        {
+            "airplane_id": str(airplane.id),
+            "registration_number": airplane.registration_number,
+            "operational_status": operational_status,
+        },
+    )
+    return airplane

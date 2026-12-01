@@ -86,7 +86,7 @@ def flight_setup(db):
         code="SAVE10", discount_type=DiscountType.PERCENT, value=Decimal("10.00"), is_active=True
     )
 
-    dep = timezone.now() + timedelta(days=2)
+    dep = (timezone.now() + timedelta(days=2)).replace(hour=10, minute=0, second=0, microsecond=0)
     flight = Flight.objects.create(
         flight_number="DA777",
         origin=jfk,

@@ -33,6 +33,7 @@ class Discount(models.Model):
     valid_from = models.DateTimeField(default=timezone.now)
     valid_until = models.DateTimeField(null=True, blank=True)
     is_active = models.BooleanField(default=True)
+    min_loyalty_tier = models.CharField(max_length=16, blank=True, default="")
 
     class Meta:
         ordering = ["code"]
@@ -81,6 +82,10 @@ class Booking(models.Model):
     )
     subtotal_amount = models.DecimalField(max_digits=12, decimal_places=2, default=Decimal("0.00"))
     discount_amount = models.DecimalField(max_digits=12, decimal_places=2, default=Decimal("0.00"))
+    miles_redeemed = models.PositiveIntegerField(default=0)
+    miles_discount_amount = models.DecimalField(
+        max_digits=12, decimal_places=2, default=Decimal("0.00")
+    )
     total_amount = models.DecimalField(max_digits=12, decimal_places=2, default=Decimal("0.00"))
     status = models.CharField(
         max_length=20, choices=BookingStatus.choices, default=BookingStatus.RESERVED, db_index=True
@@ -100,9 +105,12 @@ class Booking(models.Model):
         discount_amt = (
             self.discount.calculate_discount(subtotal) if self.discount else Decimal("0.00")
         )
+        miles_amt = Decimal(self.miles_discount_amount or Decimal("0.00")).quantize(Decimal("0.01"))
         self.subtotal_amount = subtotal.quantize(Decimal("0.01"))
         self.discount_amount = discount_amt.quantize(Decimal("0.01"))
-        self.total_amount = max(subtotal - discount_amt, Decimal("0.00")).quantize(Decimal("0.01"))
+        self.total_amount = max(subtotal - discount_amt - miles_amt, Decimal("0.00")).quantize(
+            Decimal("0.01")
+        )
         self.save(update_fields=["subtotal_amount", "discount_amount", "total_amount"])
 
 

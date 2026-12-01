@@ -112,9 +112,96 @@ test.describe("DjangoAir ERP End-to-End Browser Flows", () => {
     await page.click("#staff-login-btn");
     await expect(page.getByRole("button", { name: /Supervisor Control \(L3\)/ })).toBeVisible();
 
+    await expect(page.getByText("Revenue, Load Factor & Operations Dashboard")).toBeVisible();
+    await expect(page.getByText("Crew & Pilot Scheduling")).toBeVisible();
+    await expect(page.getByText("Aircraft Maintenance & Airworthiness")).toBeVisible();
+
     const optName = `E2E Lounge ${Date.now()}`;
     await page.fill('input[placeholder*="Option name"]', optName);
     await page.getByRole("button", { name: "Add Option" }).click();
     await expect(page.getByText(optName)).toBeVisible();
+  });
+
+  test("Round-Trip search + Interactive Cabin Seat Map (Redis TTL hold) issues 2 leg tickets", async ({
+    page,
+  }) => {
+    await page.goto("/");
+
+    await page.click("#trip-type-roundtrip");
+    await page.selectOption("#search-origin", "JFK");
+    await page.selectOption("#search-destination", "LHR");
+    await page.click("#search-submit-btn");
+
+    // Select outbound seat class -> interactive cabin seat map loads
+    const outboundCard = page.locator(".da-seat-card:not(.da-return-seat-card)").first();
+    await expect(outboundCard).toBeVisible();
+    await outboundCard.click();
+
+    const outboundSeatBtn = page.locator(".da-seat-map-panel .da-cabin-seat:not([disabled])").first();
+    await expect(outboundSeatBtn).toBeVisible();
+    const chosenOutSeat = (await outboundSeatBtn.getAttribute("data-seat")).trim();
+    await outboundSeatBtn.click();
+    await expect(page.getByText(`Held: ${chosenOutSeat}`)).toBeVisible();
+
+    // Select return flight seat class
+    const returnCard = page.locator(".da-return-seat-card").first();
+    await expect(returnCard).toBeVisible();
+    await returnCard.click();
+
+    await page.click("#continue-checkout-btn");
+    await page.fill("#contact-email", `roundtrip.e2e.${Date.now()}@example.com`);
+    await page.click("#pay-and-book-btn");
+
+    await expect(page.getByText("Booking Confirmed & Paid")).toBeVisible();
+    await expect(page.locator(".da-ticket-code")).toHaveCount(2);
+    await expect(page.getByText(`Seat ${chosenOutSeat}`)).toBeVisible();
+  });
+
+  test("AI Disruption & Rebooking Copilot retrieves policy citations and executes HITL rebooking", async ({
+    page,
+  }) => {
+    await page.goto("/");
+    await page.click("#nav-personal-cabinet");
+    await page.click("#fill-demo-customer-btn");
+    await page.click("#cabinet-login-btn");
+
+    await expect(page.getByText("Disruption & Rebooking Assistant")).toBeVisible();
+
+    // Ask Copilot for rebooking options on Alice's upcoming flight
+    await page.click("#copilot-chip-rebook");
+    await expect(page.getByText("Cited Airline Policy Clauses (RAG)")).toBeVisible();
+    await expect(page.getByText("Grounded & Verified")).toBeVisible();
+    await expect(page.locator("#copilot-confirm-proposal-btn")).toBeVisible();
+
+    // Human-in-the-loop confirmation executes the proposal cleanly
+    await page.click("#copilot-confirm-proposal-btn");
+    await expect(page.getByText(/Rebooking confirmed!/i)).toBeVisible();
+  });
+
+  test("GDPR Privacy Center logs consent updates and exports DSAR personal data archive", async ({
+    page,
+  }) => {
+    await page.goto("/");
+    await page.click("#nav-personal-cabinet");
+    await page.click("#fill-demo-customer-btn");
+    await page.click("#cabinet-login-btn");
+
+    await expect(page.getByText("DjangoAir SkyMiles Frequent Flyer")).toBeVisible();
+    await expect(page.getByText("SILVER TIER", { exact: true })).toBeVisible();
+    await expect(page.getByText("Privacy & Data Governance Center")).toBeVisible();
+
+    // Toggle Privacy Policy consent switch and verify immutable ledger update
+    await page.locator("#consent-privacy_policy").click();
+    await expect(
+      page.getByText(/Privacy Policy Processing (granted|withdrawn) and logged\./i)
+    ).toBeVisible();
+
+    // Trigger GDPR Art. 15/20 Right of Access JSON export
+    const [download] = await Promise.all([
+      page.waitForEvent("download"),
+      page.click("#gdpr-export-btn"),
+    ]);
+    expect(download.suggestedFilename()).toBe("djangoair-dsar-export.json");
+    await expect(page.getByText(/Personal data export generated/i)).toBeVisible();
   });
 });

@@ -32,11 +32,23 @@ class SeatType(models.Model):
         return f"{self.name} (x{self.price_multiplier})"
 
 
+class AirplaneOperationalStatus(models.TextChoices):
+    ACTIVE = "ACTIVE", "Active"
+    IN_MAINTENANCE = "IN_MAINTENANCE", "In Maintenance"
+    GROUNDED = "GROUNDED", "Grounded"
+
+
 class Airplane(models.Model):
     id = models.UUIDField(primary_key=True, default=uuid.uuid4, editable=False)
     registration_number = models.CharField(max_length=32, unique=True)
     model_name = models.CharField(max_length=120)
     total_capacity = models.PositiveIntegerField(default=0)
+    operational_status = models.CharField(
+        max_length=24,
+        choices=AirplaneOperationalStatus.choices,
+        default=AirplaneOperationalStatus.ACTIVE,
+        db_index=True,
+    )
 
     class Meta:
         ordering = ["registration_number"]

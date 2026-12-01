@@ -71,4 +71,9 @@ urlpatterns = [
     path("api/v1/", include("apps.bookings.urls")),
     path("api/v1/", include("apps.payments.urls")),
     path("api/v1/", include("apps.integrations.urls")),
+    path("api/v1/", include("apps.copilot.urls")),
+    path("api/v1/", include("apps.privacy.urls")),
+    path("api/v1/", include("apps.crew.urls")),
+    path("api/v1/", include("apps.maintenance.urls")),
+    path("api/v1/", include("apps.loyalty.urls")),
 ]

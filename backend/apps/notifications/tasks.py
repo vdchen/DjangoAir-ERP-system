@@ -1,4 +1,5 @@
 import logging
+import smtplib
 
 from celery import shared_task
 from django.conf import settings
@@ -105,7 +106,7 @@ def send_booking_confirmation_email(
             status=EmailLog.Status.SENT,
         )
         return {"status": "sent", "recipient": booking.contact_email}
-    except Exception as exc:
+    except (smtplib.SMTPException, OSError, RuntimeError) as exc:
         logger.exception("Failed sending booking confirmation email for %s", booking_id)
         EmailLog.objects.create(
             recipient=booking.contact_email,
@@ -149,7 +150,7 @@ def send_flight_cancellation_email(
             status=EmailLog.Status.SENT,
         )
         return {"status": "sent", "recipient": recipient}
-    except Exception as exc:
+    except (smtplib.SMTPException, OSError, RuntimeError) as exc:
         logger.exception("Failed sending flight cancellation email to %s", recipient)
         EmailLog.objects.create(
             recipient=recipient,
@@ -160,3 +161,82 @@ def send_flight_cancellation_email(
             error_message=str(exc),
         )
         return {"status": "failed", "error": str(exc)}
+
+
+@shared_task(name="notifications.send_departure_reminders")
+def send_departure_reminders() -> dict:
+    """Celery Beat task sending exact-once 24-hour departure reminder emails for PAID bookings."""
+    from datetime import timedelta
+
+    from django.utils import timezone
+
+    from apps.bookings.models import Booking, BookingStatus, TicketStatus
+
+    now = timezone.now()
+    window_start = now + timedelta(hours=23)
+    window_end = now + timedelta(hours=25)
+
+    upcoming_bookings = (
+        Booking.objects.filter(
+            status=BookingStatus.PAID,
+            tickets__flight__departure_time__gte=window_start,
+            tickets__flight__departure_time__lte=window_end,
+        )
+        .exclude(tickets__status=TicketStatus.CANCELLED)
+        .distinct()
+        .prefetch_related("tickets__flight__origin", "tickets__flight__destination")
+    )
+
+    sent = 0
+    skipped = 0
+    for booking in upcoming_bookings:
+        subject = f"DjangoAir 24h Flight Reminder — Booking {booking.booking_reference}"
+        already_sent = EmailLog.objects.filter(
+            template_type="DEPARTURE_REMINDER_24H",
+            subject=subject,
+            status=EmailLog.Status.SENT,
+        ).exists()
+        if already_sent:
+            skipped += 1
+            continue
+
+        first_ticket = booking.tickets.exclude(status=TicketStatus.CANCELLED).first()
+        if not first_ticket:
+            continue
+        flight = first_ticket.flight
+        body = (
+            f"Hello,\n\n"
+            f"Reminder: your DjangoAir flight {flight.flight_number} "
+            f"({flight.origin.code} -> {flight.destination.code}) departs at "
+            f"{flight.departure_time.strftime('%Y-%m-%d %H:%M UTC')} from Gate {flight.gate}.\n"
+            f"Booking Reference: {booking.booking_reference}\n"
+            f"Complete online check-in in your Personal Cabinet to download your QR boarding pass.\n"
+        )
+        try:
+            send_mail(
+                subject=subject,
+                message=body,
+                from_email=settings.DEFAULT_FROM_EMAIL,
+                recipient_list=[booking.contact_email],
+                fail_silently=False,
+            )
+            EmailLog.objects.create(
+                recipient=booking.contact_email,
+                subject=subject,
+                template_type="DEPARTURE_REMINDER_24H",
+                body_preview=body[:1000],
+                status=EmailLog.Status.SENT,
+            )
+            sent += 1
+        except (smtplib.SMTPException, OSError, RuntimeError) as exc:
+            logger.exception("Failed sending 24h reminder for %s", booking.booking_reference)
+            EmailLog.objects.create(
+                recipient=booking.contact_email,
+                subject=subject,
+                template_type="DEPARTURE_REMINDER_24H",
+                body_preview=body[:1000],
+                status=EmailLog.Status.FAILED,
+                error_message=str(exc),
+            )
+
+    return {"sent": sent, "skipped": skipped}

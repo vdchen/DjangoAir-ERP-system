@@ -36,6 +36,7 @@ def _ticket_queryset():
 
 class BookingCreateView(APIView):
     permission_classes = [AllowAny]
+    throttle_scope = "booking"
 
     @idempotent_endpoint
     def post(self, request):
@@ -50,6 +51,11 @@ class BookingCreateView(APIView):
             option_ids=data.get("option_ids", []),
             discount_code=data.get("discount_code") or None,
             authenticated_user=request.user if request.user.is_authenticated else None,
+            return_flight_id=data.get("return_flight_id") or None,
+            return_seat_type_id=data.get("return_seat_type_id") or None,
+            hold_token=data.get("hold_token") or None,
+            return_hold_token=data.get("return_hold_token") or None,
+            redeem_miles=data.get("redeem_miles", 0),
         )
         BOOKINGS_CREATED_TOTAL.inc()
         booking = (
@@ -87,6 +93,8 @@ class ValidateDiscountView(APIView):
     permission_classes = [AllowAny]
 
     def post(self, request):
+        from apps.loyalty.services import user_meets_loyalty_tier
+
         serializer = DiscountValidateSerializer(data=request.data)
         serializer.is_valid(raise_exception=True)
         code = serializer.validated_data["code"].strip()
@@ -103,6 +111,17 @@ class ValidateDiscountView(APIView):
                 {"valid": False, "detail": "Promo code is expired or inactive."},
                 status=status.HTTP_400_BAD_REQUEST,
             )
+        if discount.min_loyalty_tier and not user_meets_loyalty_tier(
+            request.user if request.user.is_authenticated else None,
+            discount.min_loyalty_tier,
+        ):
+            return Response(
+                {
+                    "valid": False,
+                    "detail": f"Promo code {discount.code} requires {discount.min_loyalty_tier} loyalty tier or higher.",
+                },
+                status=status.HTTP_403_FORBIDDEN,
+            )
         discount_amount = discount.calculate_discount(subtotal)
         return Response(
             {
@@ -110,6 +129,7 @@ class ValidateDiscountView(APIView):
                 "code": discount.code,
                 "discount_type": discount.discount_type,
                 "value": str(discount.value),
+                "min_loyalty_tier": discount.min_loyalty_tier,
                 "discount_amount": str(discount_amount),
                 "final_total": str(max(subtotal - discount_amount, 0)),
             }
