@@ -1,7 +1,6 @@
 import uuid
-from decimal import Decimal
 
-from django.db import transaction
+from django.shortcuts import get_object_or_404
 from django.utils.dateparse import parse_date
 from rest_framework import generics, status
 from rest_framework.exceptions import ValidationError
@@ -9,47 +8,72 @@ from rest_framework.permissions import AllowAny
 from rest_framework.response import Response
 from rest_framework.views import APIView
 
-from apps.accounts.models import CustomerProfile
 from apps.accounts.permissions import IsCheckInManagerOrAbove, IsSupervisor
 from apps.integrations.events import publish_domain_event
-from apps.notifications.tasks import send_flight_cancellation_email
+from apps.integrations.pagination import OptionalPageNumberPagination
 
 from .models import Flight, FlightStatus, Option
+from .seat_map import (
+    DEFAULT_SEAT_HOLD_TTL_SECONDS,
+    SeatHoldConflictError,
+    get_flight_seat_map,
+    hold_seats,
+    release_seats,
+)
 from .serializers import FlightCreateSerializer, FlightListSerializer, OptionSerializer
+from .services import FlightAlreadyCancelledError, cancel_flight_and_refund
+
+
+def _filter_scheduled_flights(
+    *, destination: str = "", origin: str = "", date_str: str = ""
+):
+    qs = (
+        Flight.objects.select_related("origin", "destination", "airplane")
+        .prefetch_related("airplane__seat_configs__seat_type", "available_options")
+        .filter(status=FlightStatus.SCHEDULED)
+    )
+    if destination:
+        if len(destination) <= 8:
+            qs = qs.filter(destination__code__iexact=destination)
+        else:
+            try:
+                dest_uuid = uuid.UUID(destination)
+            except ValueError as exc:
+                raise ValidationError(
+                    {"destination": "Destination must be an airport code or valid UUID."}
+                ) from exc
+            qs = qs.filter(destination__id=dest_uuid)
+    if origin:
+        if len(origin) <= 8:
+            qs = qs.filter(origin__code__iexact=origin)
+        else:
+            try:
+                origin_uuid = uuid.UUID(origin)
+            except ValueError as exc:
+                raise ValidationError(
+                    {"origin": "Origin must be an airport code or valid UUID."}
+                ) from exc
+            qs = qs.filter(origin__id=origin_uuid)
+    if date_str:
+        parsed = parse_date(date_str)
+        if parsed:
+            qs = qs.filter(departure_time__date=parsed)
+    return qs
 
 
 class FlightSearchView(generics.ListAPIView):
-    """Customer flight search by destination (code or UUID), date (YYYY-MM-DD), and passengers."""
+    """Customer flight search (one-way or round-trip when return_date is provided)."""
 
     serializer_class = FlightListSerializer
     permission_classes = [AllowAny]
+    pagination_class = OptionalPageNumberPagination
 
     def get_queryset(self):
-        qs = (
-            Flight.objects.select_related("origin", "destination", "airplane")
-            .prefetch_related("airplane__seat_configs__seat_type", "available_options")
-            .filter(status=FlightStatus.SCHEDULED)
+        return _filter_scheduled_flights(
+            destination=self.request.query_params.get("destination", "").strip(),
+            origin=self.request.query_params.get("origin", "").strip(),
+            date_str=self.request.query_params.get("date", "").strip(),
         )
-        destination = self.request.query_params.get("destination", "").strip()
-        if destination:
-            if len(destination) <= 8:
-                qs = qs.filter(destination__code__iexact=destination)
-            else:
-                try:
-                    dest_uuid = uuid.UUID(destination)
-                except ValueError as exc:
-                    raise ValidationError(
-                        {"destination": "Destination must be an airport code or valid UUID."}
-                    ) from exc
-                qs = qs.filter(destination__id=dest_uuid)
-
-        date_str = self.request.query_params.get("date", "").strip()
-        if date_str:
-            parsed = parse_date(date_str)
-            if parsed:
-                qs = qs.filter(departure_time__date=parsed)
-
-        return qs
 
     def list(self, request, *args, **kwargs):
         raw_passengers = request.query_params.get("passengers", "1")
@@ -59,9 +83,44 @@ class FlightSearchView(generics.ListAPIView):
             raise ValidationError({"passengers": "Passengers must be a positive integer."}) from exc
         if passengers < 1:
             raise ValidationError({"passengers": "Passengers must be at least 1."})
+        return_date = request.query_params.get("return_date", "").strip()
+        origin = request.query_params.get("origin", "").strip()
+        destination = request.query_params.get("destination", "").strip()
+
         queryset = Flight.attach_booked_counts(list(self.get_queryset()))
         filtered = [f for f in queryset if f.total_available_seats() >= passengers]
         default_opts = list(Option.objects.filter(is_active=True))
+
+        if return_date:
+            # Round-trip mode: return flights depart from outbound destination back to origin
+            return_origin = destination
+            return_dest = origin
+            ret_qs = _filter_scheduled_flights(
+                origin=return_origin,
+                destination=return_dest,
+                date_str=return_date,
+            )
+            if not return_dest and filtered:
+                outbound_origins = {f.origin.code for f in filtered}
+                ret_qs = ret_qs.filter(destination__code__in=outbound_origins)
+            ret_flights = Flight.attach_booked_counts(list(ret_qs))
+            ret_filtered = [f for f in ret_flights if f.total_available_seats() >= passengers]
+
+            ctx = {"default_active_options": default_opts}
+            return Response(
+                {
+                    "trip_type": "round_trip",
+                    "outbound": self.get_serializer(filtered, many=True, context=ctx).data,
+                    "return": self.get_serializer(ret_filtered, many=True, context=ctx).data,
+                }
+            )
+
+        page = self.paginate_queryset(filtered)
+        if page is not None:
+            serializer = self.get_serializer(
+                page, many=True, context={"default_active_options": default_opts}
+            )
+            return self.get_paginated_response(serializer.data)
         serializer = self.get_serializer(
             filtered, many=True, context={"default_active_options": default_opts}
         )
@@ -76,10 +135,74 @@ class FlightDetailView(generics.RetrieveAPIView):
     permission_classes = [AllowAny]
 
 
+class FlightSeatMapView(APIView):
+    """Return interactive aircraft cabin seat grid with live occupied and Redis-held statuses."""
+
+    permission_classes = [AllowAny]
+
+    def get(self, request, pk):
+        flight = get_object_or_404(
+            Flight.objects.select_related("airplane").prefetch_related(
+                "airplane__seat_configs__seat_type"
+            ),
+            pk=pk,
+        )
+        hold_token = request.query_params.get("hold_token", "").strip() or None
+        return Response(get_flight_seat_map(flight, hold_token=hold_token))
+
+
+class FlightSeatHoldView(APIView):
+    """Place (POST) or release (DELETE) temporary Redis TTL seat holds during checkout."""
+
+    permission_classes = [AllowAny]
+
+    def post(self, request, pk):
+        flight = get_object_or_404(
+            Flight.objects.select_related("airplane").prefetch_related(
+                "airplane__seat_configs__seat_type"
+            ),
+            pk=pk,
+        )
+        seat_numbers = request.data.get("seat_numbers") or []
+        hold_token = request.data.get("hold_token") or None
+        ttl_seconds = request.data.get("ttl_seconds", DEFAULT_SEAT_HOLD_TTL_SECONDS)
+        if not isinstance(seat_numbers, list):
+            return Response(
+                {"detail": "seat_numbers must be a list of seat codes."},
+                status=status.HTTP_400_BAD_REQUEST,
+            )
+        try:
+            result = hold_seats(
+                flight=flight,
+                seat_numbers=seat_numbers,
+                hold_token=hold_token,
+                ttl_seconds=ttl_seconds,
+            )
+        except SeatHoldConflictError as exc:
+            return Response({"detail": str(exc)}, status=status.HTTP_409_CONFLICT)
+        return Response(result, status=status.HTTP_200_OK)
+
+    def delete(self, request, pk):
+        seat_numbers = request.data.get("seat_numbers") or []
+        hold_token = str(request.data.get("hold_token") or "").strip()
+        if not hold_token or not isinstance(seat_numbers, list):
+            return Response(
+                {"detail": "hold_token and seat_numbers list are required."},
+                status=status.HTTP_400_BAD_REQUEST,
+            )
+        result = release_seats(
+            flight_id=str(pk),
+            seat_numbers=seat_numbers,
+            hold_token=hold_token,
+        )
+        return Response(result, status=status.HTTP_200_OK)
+
+
 class StaffFlightListCreateView(generics.ListCreateAPIView):
     queryset = Flight.objects.select_related("origin", "destination", "airplane").prefetch_related(
         "airplane__seat_configs__seat_type", "available_options"
     )
+    pagination_class = OptionalPageNumberPagination
 
     def get_permissions(self):
         if self.request.method == "POST":
@@ -92,7 +215,17 @@ class StaffFlightListCreateView(generics.ListCreateAPIView):
         return FlightListSerializer
 
     def list(self, request, *args, **kwargs):
-        flights = Flight.attach_booked_counts(list(self.get_queryset()))
+        qs = self.get_queryset()
+        page = self.paginate_queryset(qs)
+        if page is not None:
+            flights = Flight.attach_booked_counts(list(page))
+            default_opts = list(Option.objects.filter(is_active=True))
+            serializer = self.get_serializer(
+                flights, many=True, context={"default_active_options": default_opts}
+            )
+            return self.get_paginated_response(serializer.data)
+
+        flights = Flight.attach_booked_counts(list(qs))
         default_opts = list(Option.objects.filter(is_active=True))
         serializer = self.get_serializer(
             flights, many=True, context={"default_active_options": default_opts}
@@ -124,69 +257,16 @@ class StaffFlightCancelView(APIView):
 
     permission_classes = [IsSupervisor]
 
-    @transaction.atomic
     def post(self, request, pk):
-        from apps.bookings.models import Booking, BookingStatus, TicketStatus
-        from apps.payments.models import PaymentStatus
-
-        flight = generics.get_object_or_404(Flight.objects.select_for_update(), pk=pk)
-        if flight.status == FlightStatus.CANCELLED:
-            return Response(
-                {"detail": "Flight is already cancelled."}, status=status.HTTP_400_BAD_REQUEST
-            )
-
-        flight.status = FlightStatus.CANCELLED
-        flight.save(update_fields=["status"])
-
-        affected_bookings = (
-            Booking.objects.filter(tickets__flight=flight)
-            .exclude(status=BookingStatus.CANCELLED)
-            .distinct()
-            .select_related("user")
-            .prefetch_related("payments")
-        )
-
-        refunded_count = 0
-        for booking in affected_bookings:
-            refund_amount = Decimal("0.00")
-            if booking.status == BookingStatus.PAID:
-                refund_amount = booking.total_amount
-                profile, _ = CustomerProfile.objects.get_or_create(user=booking.user)
-                if refund_amount > 0:
-                    profile.credit(refund_amount)
-                booking.payments.filter(status=PaymentStatus.SUCCEEDED).update(
-                    status=PaymentStatus.REFUNDED
-                )
-                refunded_count += 1
-
-            booking.tickets.filter(flight=flight).update(status=TicketStatus.CANCELLED)
-            booking.status = BookingStatus.CANCELLED
-            booking.save(update_fields=["status"])
-
-            transaction.on_commit(
-                lambda recipient=booking.contact_email, fnum=flight.flight_number, ref=booking.booking_reference, amt=str(refund_amount): (
-                    send_flight_cancellation_email.delay(
-                        recipient=recipient,
-                        flight_number=fnum,
-                        booking_reference=ref,
-                        refund_amount=amt,
-                    )
-                )
-            )
-
-        publish_domain_event(
-            "flight.cancelled",
-            {
-                "flight_id": str(flight.id),
-                "flight_number": flight.flight_number,
-                "refunded_bookings": refunded_count,
-            },
-        )
+        try:
+            result = cancel_flight_and_refund(pk)
+        except FlightAlreadyCancelledError as exc:
+            return Response({"detail": str(exc)}, status=status.HTTP_400_BAD_REQUEST)
 
         return Response(
             {
-                "flight": FlightListSerializer(flight).data,
-                "refunded_bookings": refunded_count,
+                "flight": FlightListSerializer(result.flight).data,
+                "refunded_bookings": result.refunded_bookings,
             },
             status=status.HTTP_200_OK,
         )
@@ -195,6 +275,7 @@ class StaffFlightCancelView(APIView):
 class StaffOptionListCreateView(generics.ListCreateAPIView):
     queryset = Option.objects.all()
     serializer_class = OptionSerializer
+    pagination_class = OptionalPageNumberPagination
 
     def get_permissions(self):
         if self.request.method == "POST":
@@ -206,3 +287,19 @@ class StaffOptionDetailView(generics.RetrieveUpdateDestroyAPIView):
     queryset = Option.objects.all()
     serializer_class = OptionSerializer
     permission_classes = [IsSupervisor]
+
+
+class StaffSupervisorAnalyticsView(APIView):
+    """Supervisor revenue, cabin load factor, luggage/ancillary fees, cancellation rate & fleet KPIs."""
+
+    permission_classes = [IsSupervisor]
+
+    def get(self, request):
+        from .analytics import compute_supervisor_analytics
+
+        raw_days = request.query_params.get("days", "30")
+        try:
+            days = int(raw_days)
+        except (TypeError, ValueError):
+            days = 30
+        return Response(compute_supervisor_analytics(days=days))

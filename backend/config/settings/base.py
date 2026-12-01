@@ -35,6 +35,11 @@ INSTALLED_APPS = [
     "apps.payments",
     "apps.notifications",
     "apps.integrations",
+    "apps.copilot",
+    "apps.privacy",
+    "apps.crew",
+    "apps.maintenance",
+    "apps.loyalty",
 ]
 
 MIDDLEWARE = [
@@ -111,6 +116,15 @@ REST_FRAMEWORK = {
     "DEFAULT_PERMISSION_CLASSES": (
         "rest_framework.permissions.AllowAny",
     ),
+    "DEFAULT_THROTTLE_CLASSES": (
+        "rest_framework.throttling.ScopedRateThrottle",
+    ),
+    "DEFAULT_THROTTLE_RATES": {
+        "auth": os.environ.get("THROTTLE_RATE_AUTH", "60/min"),
+        "booking": os.environ.get("THROTTLE_RATE_BOOKING", "60/min"),
+        "copilot": os.environ.get("THROTTLE_RATE_COPILOT", "60/min"),
+        "privacy": os.environ.get("THROTTLE_RATE_PRIVACY", "30/min"),
+    },
     "DEFAULT_SCHEMA_CLASS": "drf_spectacular.openapi.AutoSchema",
 }
 
@@ -123,7 +137,7 @@ SIMPLE_JWT = {
 SPECTACULAR_SETTINGS = {
     "TITLE": "DjangoAir ERP API",
     "DESCRIPTION": "Airline Management ERP System REST API for Customer Booking, Personal Cabinet, Payments, and Role-Governed Staff Operations.",
-    "VERSION": "1.0.0",
+    "VERSION": "1.2.0",
 }
 
 CORS_ALLOW_ALL_ORIGINS = False
@@ -138,7 +152,7 @@ CSRF_TRUSTED_ORIGINS = [
     if origin.strip()
 ]
 
-# Redis & Celery
+# Redis & Celery + Celery Beat Scheduled Jobs
 REDIS_URL = os.environ.get("REDIS_URL", "redis://redis:6379/0")
 REDIS_EVENTS_CHANNEL = os.environ.get("REDIS_EVENTS_CHANNEL", "djangoair:events")
 CELERY_BROKER_URL = os.environ.get("CELERY_BROKER_URL", REDIS_URL)
@@ -147,6 +161,27 @@ CELERY_TASK_ALWAYS_EAGER = False
 CELERY_ACCEPT_CONTENT = ["json"]
 CELERY_TASK_SERIALIZER = "json"
 CELERY_RESULT_SERIALIZER = "json"
+UNPAID_BOOKING_TTL_MINUTES = int(os.environ.get("UNPAID_BOOKING_TTL_MINUTES", "15"))
+GDPR_EMAIL_RETENTION_DAYS = int(os.environ.get("GDPR_EMAIL_RETENTION_DAYS", "365"))
+GDPR_IDEMPOTENCY_RETENTION_DAYS = int(os.environ.get("GDPR_IDEMPOTENCY_RETENTION_DAYS", "30"))
+CELERY_BEAT_SCHEDULE = {
+    "expire-unpaid-bookings-every-2m": {
+        "task": "bookings.expire_unpaid_bookings",
+        "schedule": 120.0,
+    },
+    "retry-failed-outbox-every-1m": {
+        "task": "integrations.retry_failed_outbox_events",
+        "schedule": 60.0,
+    },
+    "send-departure-reminders-every-30m": {
+        "task": "notifications.send_departure_reminders",
+        "schedule": 1800.0,
+    },
+    "purge-expired-gdpr-daily": {
+        "task": "privacy.purge_expired_gdpr_data",
+        "schedule": 86400.0,
+    },
+}
 
 # Email
 EMAIL_BACKEND = os.environ.get(
@@ -172,10 +207,27 @@ WEBHOOK_TIMEOUT_SECONDS = int(os.environ.get("WEBHOOK_TIMEOUT_SECONDS", "5"))
 GOOGLE_OAUTH_CLIENT_ID = os.environ.get("GOOGLE_OAUTH_CLIENT_ID", "")
 GOOGLE_OAUTH_DEV_MOCK_ENABLED = os.environ.get("GOOGLE_OAUTH_DEV_MOCK_ENABLED", "0") == "1"
 
+# Pluggable Payment Gateway Provider ("emulated" | "stripe")
+PAYMENT_PROVIDER = os.environ.get("PAYMENT_PROVIDER", "emulated").strip().lower()
+STRIPE_SECRET_KEY = os.environ.get("STRIPE_SECRET_KEY", "")
+STRIPE_WEBHOOK_SECRET = os.environ.get("STRIPE_WEBHOOK_SECRET", "")
+
+# OpenTelemetry Distributed Tracing (OTLP HTTP)
+OTEL_TRACES_ENABLED = os.environ.get("OTEL_TRACES_ENABLED", "0") == "1"
+OTEL_EXPORTER_OTLP_ENDPOINT = os.environ.get("OTEL_EXPORTER_OTLP_ENDPOINT", "")
+OTEL_SERVICE_NAME = os.environ.get("OTEL_SERVICE_NAME", "djangoair-backend")
+
+# AI Disruption & Rebooking Copilot ("deterministic" | "openai" | "gemini")
+AI_COPILOT_PROVIDER = os.environ.get("AI_COPILOT_PROVIDER", "deterministic").strip().lower()
+OPENAI_API_KEY = os.environ.get("OPENAI_API_KEY", "")
+OPENAI_COPILOT_MODEL = os.environ.get("OPENAI_COPILOT_MODEL", "gpt-4o-mini")
+GEMINI_API_KEY = os.environ.get("GEMINI_API_KEY", "")
+GEMINI_COPILOT_MODEL = os.environ.get("GEMINI_COPILOT_MODEL", "gemini-2.0-flash")
+
 # Structured Logging (set LOG_FORMAT=json for single-line JSON logs with request_id)
 LOG_LEVEL = os.environ.get("LOG_LEVEL", "INFO")
 LOG_FORMAT = os.environ.get("LOG_FORMAT", "standard")
-LOGGING = {
+LOGGING: dict = {
     "version": 1,
     "disable_existing_loggers": False,
     "formatters": {

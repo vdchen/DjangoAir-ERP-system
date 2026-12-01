@@ -26,7 +26,7 @@ def test_seat_allocation_is_contiguous_and_handles_cancellations(api_client, fli
     flight = flight_setup["flight"]
     eco = flight_setup["eco"]
 
-    # Book 2 passengers on a fresh flight -> must allocate E1A and E1B (not skip E1B)
+    # Book 2 passengers on a fresh flight -> must allocate contiguous seats 2A and 2B (not skip 2B)
     r1 = api_client.post(
         "/api/v1/bookings/",
         {
@@ -42,7 +42,7 @@ def test_seat_allocation_is_contiguous_and_handles_cancellations(api_client, fli
     )
     assert r1.status_code == 201
     seats_first = sorted(t["seat_number"] for t in r1.data["tickets"])
-    assert seats_first == ["E1A", "E1B"]
+    assert seats_first == ["2A", "2B"]
 
     # Cancel E1A -> next booking must reuse E1A rather than colliding with E1B
     Ticket.objects.filter(ticket_code=r1.data["tickets"][0]["ticket_code"]).update(

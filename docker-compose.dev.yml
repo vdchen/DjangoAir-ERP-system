@@ -33,6 +33,15 @@ services:
     volumes:
       - ./backend:/app
 
+  celery_beat:
+    env_file:
+      - ${ENV_FILE:-.env.dev.example}
+    environment:
+      APP_ENV: dev
+      DJANGO_SETTINGS_MODULE: config.settings.dev
+    volumes:
+      - ./backend:/app
+
   mobile_ws:
     env_file: !override
       - ${ENV_FILE:-.env.dev.example}
@@ -44,3 +53,12 @@ services:
       - ${ENV_FILE:-.env.dev.example}
     volumes:
       - ./services/webhook_mock:/app
+
+  jaeger:
+    image: jaegertracing/all-in-one:1.63.0
+    profiles: ["observability"]
+    environment:
+      COLLECTOR_OTLP_ENABLED: "true"
+    ports:
+      - "16686:16686"
+      - "4318:4318"

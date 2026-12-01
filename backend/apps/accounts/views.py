@@ -23,6 +23,7 @@ from .serializers import (
 
 class LoginView(APIView):
     permission_classes = [AllowAny]
+    throttle_scope = "auth"
 
     def post(self, request):
         serializer = LoginSerializer(data=request.data)
@@ -32,6 +33,7 @@ class LoginView(APIView):
 
 class RegisterView(APIView):
     permission_classes = [AllowAny]
+    throttle_scope = "auth"
 
     def post(self, request):
         serializer = CustomerRegisterSerializer(data=request.data)
@@ -69,6 +71,7 @@ class GoogleOAuthLoginView(APIView):
     """Authenticate or link a customer via Google OAuth2 ID token (or guarded dev mock)."""
 
     permission_classes = [AllowAny]
+    throttle_scope = "auth"
 
     def post(self, request):
         serializer = GoogleOAuthLoginSerializer(data=request.data)

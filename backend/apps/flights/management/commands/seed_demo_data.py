@@ -146,7 +146,9 @@ class Command(BaseCommand):
         base_day = now.replace(hour=0)
         routes = [
             ("DA101", "JFK", "LHR", "DA-787C", 7, Decimal("420.00"), "B12"),
+            ("DA102", "LHR", "JFK", "DA-787C", 7, Decimal("430.00"), "B14"),
             ("DA204", "JFK", "CDG", "DA-787C", 7, Decimal("440.00"), "A4"),
+            ("DA205", "CDG", "JFK", "DA-787C", 7, Decimal("445.00"), "A6"),
             ("DA310", "LHR", "BER", "DA-320B", 2, Decimal("150.00"), "C8"),
             ("DA415", "CDG", "DXB", "DA-787C", 6, Decimal("510.00"), "D2"),
             ("DA520", "BER", "LHR", "DA-737A", 2, Decimal("145.00"), "A9"),
@@ -156,7 +158,7 @@ class Command(BaseCommand):
         created_upcoming = None
         for day_offset in range(1, 6):
             for idx, (fnum, orig, dest, reg, dur_h, price, gate) in enumerate(routes):
-                dep = base_day + timedelta(days=day_offset, hours=8 + (idx * 2))
+                dep = base_day + timedelta(days=day_offset, hours=6 + (idx * 2))
                 arr = dep + timedelta(hours=dur_h)
                 code = f"{fnum}-{day_offset}"
                 flight, created = Flight.objects.get_or_create(
@@ -246,7 +248,100 @@ class Command(BaseCommand):
                 boarded_at=now - timedelta(days=14, hours=1),
             )
 
-        # 8. Default Third-Party Webhook Subscription (Flask Webhook Mock)
+        # 8. Tier-Exclusive Frequent-Flyer Promo Code & Alice Loyalty Account
+        from apps.crew.models import CrewMember, CrewRole, FlightCrewAssignment
+        from apps.loyalty.models import (
+            LoyaltyAccount,
+            LoyaltyTier,
+            MilesTransaction,
+            MilesTransactionType,
+        )
+        from apps.maintenance.models import (
+            MaintenanceCheckType,
+            MaintenanceLog,
+            MaintenanceSeverity,
+            MaintenanceStatus,
+        )
+
+        Discount.objects.get_or_create(
+            code="GOLD20",
+            defaults={
+                "discount_type": DiscountType.PERCENT,
+                "value": Decimal("20.00"),
+                "is_active": True,
+                "min_loyalty_tier": LoyaltyTier.GOLD,
+            },
+        )
+        alice_loyalty, loyalty_created = LoyaltyAccount.objects.get_or_create(
+            customer_profile=alice_profile,
+            defaults={
+                "tier": LoyaltyTier.SILVER,
+                "miles_balance": 4500,
+                "lifetime_miles": 12500,
+            },
+        )
+        if loyalty_created:
+            MilesTransaction.objects.create(
+                account=alice_loyalty,
+                tx_type=MilesTransactionType.BONUS,
+                miles=4500,
+                description="Welcome Silver Tier frequent-flyer balance",
+            )
+
+        # 9. Demo Flight Crew Roster & Assignment on DA101-1
+        crew_spec = [
+            ("CPT-001", "Sarah", "Lindqvist", CrewRole.CAPTAIN, "ATPL-88421", ["Boeing 787-9 Dreamliner", "Boeing 737-800"]),
+            ("FO-002", "David", "Okonkwo", CrewRole.FIRST_OFFICER, "CPL-44219", ["Boeing 787-9 Dreamliner", "Airbus A320neo"]),
+            ("CL-003", "Sofia", "Rossi", CrewRole.CABIN_LEAD, "CC-10293", []),
+            ("FA-004", "Kenji", "Takahashi", CrewRole.FLIGHT_ATTENDANT, "CC-10412", []),
+        ]
+        seeded_crew = {}
+        for emp_code, fn, ln, role, lic, models_list in crew_spec:
+            cm, _ = CrewMember.objects.get_or_create(
+                employee_code=emp_code,
+                defaults={
+                    "first_name": fn,
+                    "last_name": ln,
+                    "role": role,
+                    "license_number": lic,
+                    "qualified_models": models_list,
+                    "is_active": True,
+                },
+            )
+            seeded_crew[emp_code] = cm
+
+        if created_upcoming:
+            for emp_code in ("CPT-001", "FO-002", "CL-003"):
+                FlightCrewAssignment.objects.get_or_create(
+                    flight=created_upcoming,
+                    crew_member=seeded_crew[emp_code],
+                    defaults={"assigned_role": seeded_crew[emp_code].role},
+                )
+
+        # 10. Demo Aircraft Maintenance Logs (completed A-Check & scheduled inspection; all aircraft remain ACTIVE)
+        if not MaintenanceLog.objects.exists():
+            supervisor = User.objects.filter(email="supervisor@djangoair.local").first()
+            MaintenanceLog.objects.create(
+                airplane=planes["DA-787C"],
+                check_type=MaintenanceCheckType.A_CHECK,
+                severity=MaintenanceSeverity.ROUTINE,
+                status=MaintenanceStatus.COMPLETED,
+                description="Completed 500-flight-hour line A-check and avionics calibration.",
+                logged_by=supervisor,
+                started_at=now - timedelta(days=3),
+                completed_at=now - timedelta(days=2),
+            )
+            MaintenanceLog.objects.create(
+                airplane=planes["DA-320B"],
+                check_type=MaintenanceCheckType.SAFETY_INSPECTION,
+                severity=MaintenanceSeverity.ROUTINE,
+                status=MaintenanceStatus.SCHEDULED,
+                description="Scheduled cabin safety & landing gear hydraulic pressure check.",
+                logged_by=supervisor,
+                started_at=now + timedelta(days=7),
+            )
+
+        # 11. Default Third-Party Webhook Subscription (Flask Webhook Mock)
         WebhookSubscription.objects.get_or_create(
             name="Flask Third-Party Webhook Mock",
             defaults={

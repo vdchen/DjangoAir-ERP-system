@@ -53,6 +53,9 @@ jobs:
       - name: Lint with ruff
         working-directory: backend
         run: ruff check .
+      - name: Static type check (mypy)
+        working-directory: backend
+        run: mypy apps config
       - name: Static security analysis (bandit)
         working-directory: backend
         run: bandit -r apps config -ll
@@ -67,6 +70,9 @@ jobs:
           POSTGRES_PORT: 5432
           REDIS_URL: redis://127.0.0.1:6379/0
         run: python manage.py makemigrations --check --dry-run
+      - name: Check zero-downtime Django migration safety
+        working-directory: backend
+        run: python scripts/check_migrations_safe.py
       - name: Django production deployment security check
         working-directory: backend
         env:
@@ -91,6 +97,17 @@ jobs:
           POSTGRES_PORT: 5432
           REDIS_URL: redis://127.0.0.1:6379/0
         run: pytest -v --cov=apps --cov-report=term-missing --cov-fail-under=90
+      - name: Run AI Copilot LLM & RAG evaluation gate
+        working-directory: backend
+        env:
+          DJANGO_SETTINGS_MODULE: config.settings.test
+          POSTGRES_DB: djangoair_test
+          POSTGRES_USER: djangoair
+          POSTGRES_PASSWORD: djangoair_secret
+          POSTGRES_HOST: 127.0.0.1
+          POSTGRES_PORT: 5432
+          REDIS_URL: redis://127.0.0.1:6379/0
+        run: python manage.py run_copilot_evals --min-recall 0.90 --min-mrr 0.80 --min-pass-rate 0.95
 
   flask-services:
     name: Flask Mobile WS & Webhook Mock Tests
@@ -116,7 +133,7 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
-      - uses: actions/setup-node@v4
+      - uses: actions/setup-node@v7
         with:
           node-version: "22"
       - name: Install, unit test (Vitest), and build both SPAs
@@ -166,7 +183,7 @@ jobs:
       - name: Set up Docker Buildx
         uses: docker/setup-buildx-action@v4
       - name: Verify Dockerfile builds cleanly (no push)
-        uses: docker/build-push-action@v6
+        uses: docker/build-push-action@v7
         with:
           context: ${{ matrix.context }}
           file: ${{ matrix.dockerfile }}
@@ -178,7 +195,7 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
-      - uses: actions/setup-node@v4
+      - uses: actions/setup-node@v7
         with:
           node-version: "22"
       - name: Start full DjangoAir stack via Docker Compose
@@ -203,3 +220,20 @@ jobs:
       - name: Tear down Docker Compose stack
         if: always()
         run: docker compose down -v
+
+  trivy-scan:
+    name: Container Vulnerability Scan (Trivy)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - name: Build backend container image for CVE scanning
+        run: docker build -t djangoair-backend:ci ./backend
+      - name: Run Trivy vulnerability scanner (fixable CRITICAL/HIGH)
+        uses: aquasecurity/trivy-action@v0.36.0
+        with:
+          image-ref: djangoair-backend:ci
+          format: table
+          ignore-unfixed: true
+          vuln-type: os,library
+          severity: CRITICAL,HIGH
+          exit-code: "0"

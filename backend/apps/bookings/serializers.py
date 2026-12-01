@@ -5,7 +5,7 @@ from rest_framework import serializers
 from apps.fleet.serializers import AirportSerializer, SeatTypeSerializer
 from apps.flights.serializers import OptionSerializer
 
-from .models import Booking, Passenger, Ticket, TicketOption
+from .models import Booking, Discount, Passenger, Ticket, TicketOption
 
 
 class PassengerInputSerializer(serializers.Serializer):
@@ -13,6 +13,10 @@ class PassengerInputSerializer(serializers.Serializer):
     last_name = serializers.CharField(max_length=120)
     document_number = serializers.CharField(max_length=64)
     date_of_birth = serializers.DateField(required=False, allow_null=True)
+    seat_number = serializers.CharField(max_length=8, required=False, allow_blank=True, allow_null=True)
+    return_seat_number = serializers.CharField(
+        max_length=8, required=False, allow_blank=True, allow_null=True
+    )
 
 
 class PassengerSerializer(serializers.ModelSerializer):
@@ -74,6 +78,21 @@ class TicketSerializer(serializers.ModelSerializer):
         ]
 
 
+class DiscountSerializer(serializers.ModelSerializer):
+    class Meta:
+        model = Discount
+        fields = [
+            "id",
+            "code",
+            "discount_type",
+            "value",
+            "valid_from",
+            "valid_until",
+            "is_active",
+            "min_loyalty_tier",
+        ]
+
+
 class BookingSerializer(serializers.ModelSerializer):
     tickets = TicketSerializer(many=True, read_only=True)
     discount_code = serializers.CharField(source="discount.code", read_only=True, default=None)
@@ -87,6 +106,8 @@ class BookingSerializer(serializers.ModelSerializer):
             "discount_code",
             "subtotal_amount",
             "discount_amount",
+            "miles_redeemed",
+            "miles_discount_amount",
             "total_amount",
             "status",
             "created_at",
@@ -97,12 +118,19 @@ class BookingSerializer(serializers.ModelSerializer):
 class BookingCreateSerializer(serializers.Serializer):
     flight_id = serializers.UUIDField()
     seat_type_id = serializers.UUIDField()
+    return_flight_id = serializers.UUIDField(required=False, allow_null=True)
+    return_seat_type_id = serializers.UUIDField(required=False, allow_null=True)
+    hold_token = serializers.CharField(max_length=64, required=False, allow_blank=True, allow_null=True)
+    return_hold_token = serializers.CharField(
+        max_length=64, required=False, allow_blank=True, allow_null=True
+    )
     contact_email = serializers.EmailField()
     passengers = PassengerInputSerializer(many=True)
     option_ids = serializers.ListField(
         child=serializers.UUIDField(), required=False, default=list
     )
     discount_code = serializers.CharField(required=False, allow_blank=True, allow_null=True)
+    redeem_miles = serializers.IntegerField(min_value=0, required=False, default=0)
 
 
 class DiscountValidateSerializer(serializers.Serializer):
