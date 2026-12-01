@@ -119,7 +119,7 @@ test.describe("DjangoAir ERP End-to-End Browser Flows", () => {
     const optName = `E2E Lounge ${Date.now()}`;
     await page.fill('input[placeholder*="Option name"]', optName);
     await page.getByRole("button", { name: "Add Option" }).click();
-    await expect(page.getByText(optName)).toBeVisible();
+    await expect(page.getByText(optName, { exact: true })).toBeVisible();
   });
 
   test("Round-Trip search + Interactive Cabin Seat Map (Redis TTL hold) issues 2 leg tickets", async ({
