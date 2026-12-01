@@ -67,6 +67,7 @@ jobs:
           images: ${{ env.REGISTRY }}/${{ github.repository }}/${{ matrix.service }}
           tags: |
             type=ref,event=branch
+            type=ref,event=tag
             type=semver,pattern={{version}}
             type=semver,pattern={{major}}.{{minor}}
             type=sha,prefix=sha-
@@ -152,7 +153,32 @@ jobs:
           IMAGE_TAG: ${{ github.ref_name == 'main' && 'latest' || github.ref_name }}
         run: |
           echo "Promoting ${IMAGE_TAG} (sha-${GITHUB_SHA::7}) to PRODUCTION environment"
-          docker compose -f docker-compose.yml -f docker-compose.prod.yml config -q
+          docker compose -f docker-compose.yml -f docker-compose.prod.yml --profile backups --profile observability config -q
+      - name: Deploy to production server over SSH (if configured)
+        env:
+          DEPLOY_HOST: ${{ secrets.DEPLOY_HOST }}
+          DEPLOY_USER: ${{ secrets.DEPLOY_USER }}
+          DEPLOY_SSH_KEY: ${{ secrets.DEPLOY_SSH_KEY }}
+          DEPLOY_PORT: ${{ secrets.DEPLOY_PORT }}
+          IMAGE_TAG: ${{ github.ref_name == 'main' && 'latest' || github.ref_name }}
+        run: |
+          if [ -z "${DEPLOY_HOST:-}" ] || [ -z "${DEPLOY_USER:-}" ] || [ -z "${DEPLOY_SSH_KEY:-}" ]; then
+            echo "DEPLOY_HOST / DEPLOY_USER / DEPLOY_SSH_KEY not configured; skipping automated SSH deploy."
+            exit 0
+          fi
+          mkdir -p ~/.ssh
+          chmod 700 ~/.ssh
+          printf '%s\n' "${DEPLOY_SSH_KEY}" > ~/.ssh/deploy_key
+          chmod 600 ~/.ssh/deploy_key
+          PORT="${DEPLOY_PORT:-22}"
+          echo "Deploying IMAGE_TAG=${IMAGE_TAG} to ${DEPLOY_USER}@${DEPLOY_HOST}:${PORT}..."
+          ssh -i ~/.ssh/deploy_key \
+            -p "${PORT}" \
+            -o StrictHostKeyChecking=accept-new \
+            -o BatchMode=yes \
+            -o ConnectTimeout=15 \
+            "${DEPLOY_USER}@${DEPLOY_HOST}" \
+            "set -euo pipefail; cd /opt/djangoair; git fetch origin main --tags; git checkout main; git pull --ff-only origin main; IMAGE_TAG='${IMAGE_TAG}' ./scripts/deploy_prod.sh"
       - name: Trigger production deployment webhook (if configured)
         env:
           DEPLOY_WEBHOOK_URL: ${{ secrets.PROD_DEPLOY_WEBHOOK_URL }}
