@@ -236,10 +236,10 @@ test.describe("DjangoAir ERP End-to-End Browser Flows", () => {
     });
 
     await page.goto("/mobile-mock/");
-    await expect(page.getByText("DjangoAir Mobile WebSocket Monitor")).toBeVisible();
+    await expect(page.getByText("DjangoAir Mobile WebSocket API (Flask Mock)")).toBeVisible();
 
     await page.goto("/mock-webhook/");
-    await expect(page.getByText("DjangoAir Webhook Partner Monitor")).toBeVisible();
+    await expect(page.getByText("Third-Party Webhook Receiver (Flask Mock)")).toBeVisible();
 
     expect(consoleErrors).toEqual([]);
   });
