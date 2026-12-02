@@ -489,3 +489,269 @@ def test_pg_db_check_constraints_enforced(users, flight_setup):
                 amount=Decimal("-0.01"),
                 status=PaymentStatus.PENDING,
             )
+
+
+@requires_postgres
+@pytest.mark.django_db(transaction=True)
+def test_pg_disrupted_ticket_concurrent_rebook_vs_refund_mutually_exclusive():
+    """4 concurrent threads racing Copilot confirm vs claim-refund on one DISRUPTED ticket -> EXACTLY 1 wins."""
+    from apps.bookings.services import claim_disrupted_ticket_refund
+    from apps.copilot.agent import CopilotActionError, confirm_rebooking_proposal
+    from apps.copilot.models import ProposalStatus, RebookingProposal
+    from apps.flights.services import cancel_flight_and_refund
+    from apps.integrations.exceptions import DomainError
+
+    _jfk, _lhr, eco, _p1, p2, f_out, _f_ret = _make_fleet_and_opposite_flights()
+    alt_dep = f_out.departure_time + timedelta(hours=6)
+    alt_flight = Flight.objects.create(
+        flight_number=f"DA{uuid.uuid4().hex[:4].upper()}",
+        origin=f_out.origin,
+        destination=f_out.destination,
+        airplane=p2,
+        departure_time=alt_dep,
+        arrival_time=alt_dep + timedelta(hours=7),
+        base_price=Decimal("260.00"),
+        status=FlightStatus.SCHEDULED,
+    )
+    user = User.objects.create_user(
+        email=f"race.disrupt.{uuid.uuid4().hex[:6]}@example.com",
+        password="Password123!",
+    )
+    CustomerProfile.objects.filter(user=user).update(balance=Decimal("0.00"))
+    booking = create_booking(
+        flight_id=f_out.id,
+        seat_type_id=eco.id,
+        contact_email=user.email,
+        passengers_data=[
+            {"first_name": "Disrupt", "last_name": "Racer", "document_number": "DR001"}
+        ],
+        authenticated_user=user,
+    )
+    pay = Payment.objects.create(
+        booking=booking,
+        user=user,
+        transaction_id=f"TXN-{uuid.uuid4().hex[:8]}",
+        provider="emulated_gateway",
+        amount=booking.total_amount,
+        status=PaymentStatus.SUCCEEDED,
+    )
+    finalize_paid_booking(booking, pay)
+    cancel_flight_and_refund(f_out.id, resolution_mode="PASSENGER_CHOICE")
+
+    orig_ticket = booking.tickets.get()
+    prop1 = RebookingProposal.objects.create(
+        user=user,
+        original_ticket=orig_ticket,
+        proposed_flight=alt_flight,
+        proposed_seat_type=eco,
+        fee_waived=True,
+        fare_difference=Decimal("0.00"),
+    )
+    prop2 = RebookingProposal.objects.create(
+        user=user,
+        original_ticket=orig_ticket,
+        proposed_flight=alt_flight,
+        proposed_seat_type=eco,
+        fee_waived=True,
+        fare_difference=Decimal("0.00"),
+    )
+
+    barrier = threading.Barrier(4)
+
+    def race_worker(idx: int) -> str:
+        try:
+            barrier.wait(timeout=10)
+            if idx == 0:
+                confirm_rebooking_proposal(proposal_id=prop1.id, actor=user)
+                return "rebooked"
+            if idx == 1:
+                confirm_rebooking_proposal(proposal_id=prop2.id, actor=user)
+                return "rebooked"
+            claim_disrupted_ticket_refund(ticket_code=orig_ticket.ticket_code, actor=user)
+            return "refunded"
+        except (CopilotActionError, DomainError, DomainValidationError):
+            return "rejected"
+        finally:
+            connections.close_all()
+
+    with ThreadPoolExecutor(max_workers=4) as pool:
+        outcomes = list(pool.map(race_worker, range(4)))
+
+    winners = [o for o in outcomes if o in ("rebooked", "refunded")]
+    assert len(winners) == 1, f"Expected exactly 1 winner, got {outcomes}"
+    if winners[0] == "rebooked":
+        assert RebookingProposal.objects.filter(
+            original_ticket=orig_ticket, status=ProposalStatus.CONFIRMED
+        ).count() == 1
+        assert CustomerProfile.objects.get(user=user).balance == Decimal("0.00")
+    else:
+        assert RebookingProposal.objects.filter(
+            original_ticket=orig_ticket, status=ProposalStatus.CONFIRMED
+        ).count() == 0
+        assert CustomerProfile.objects.get(user=user).balance == Decimal("200.00")
+
+
+@requires_postgres
+@pytest.mark.django_db(transaction=True)
+def test_pg_concurrent_balance_debit_never_overdraws():
+    """5 concurrent threads debiting $150 from a $200 balance -> EXACTLY 1 succeeds, balance == $50."""
+    user = User.objects.create_user(
+        email=f"bal.race.{uuid.uuid4().hex[:6]}@example.com",
+        password="Password123!",
+    )
+    CustomerProfile.objects.filter(user=user).update(balance=Decimal("200.00"))
+    barrier = threading.Barrier(5)
+
+    def debit_worker(_idx: int) -> str:
+        try:
+            profile = CustomerProfile.objects.get(user=user)
+            barrier.wait(timeout=10)
+            profile.debit(Decimal("150.00"))
+            return "ok"
+        except ValueError:
+            return "insufficient"
+        finally:
+            connections.close_all()
+
+    with ThreadPoolExecutor(max_workers=5) as pool:
+        outcomes = list(pool.map(debit_worker, range(5)))
+
+    assert outcomes.count("ok") == 1
+    assert outcomes.count("insufficient") == 4
+    assert CustomerProfile.objects.get(user=user).balance == Decimal("50.00")
+
+
+@requires_postgres
+@pytest.mark.django_db(transaction=True)
+def test_pg_concurrent_loyalty_miles_redemption_never_overdraws():
+    """5 concurrent bookings each redeeming 4,000 miles from a 5,000-mile account -> EXACTLY 1 succeeds."""
+    _jfk, _lhr, eco, _p1, _p2, f_out, _f_ret = _make_fleet_and_opposite_flights()
+    user = User.objects.create_user(
+        email=f"miles.race.{uuid.uuid4().hex[:6]}@example.com",
+        password="Password123!",
+    )
+    profile = CustomerProfile.objects.get(user=user)
+    acct, _ = LoyaltyAccount.objects.get_or_create(customer_profile=profile)
+    acct.miles_balance = 5000
+    acct.save(update_fields=["miles_balance"])
+
+    barrier = threading.Barrier(5)
+
+    def redeem_worker(idx: int) -> str:
+        try:
+            barrier.wait(timeout=10)
+            create_booking(
+                flight_id=f_out.id,
+                seat_type_id=eco.id,
+                contact_email=user.email,
+                passengers_data=[
+                    {"first_name": f"M{idx}", "last_name": "Racer", "document_number": f"MR{idx}"}
+                ],
+                authenticated_user=user,
+                redeem_miles=4000,
+            )
+            return "ok"
+        except DomainValidationError:
+            return "insufficient"
+        finally:
+            connections.close_all()
+
+    with ThreadPoolExecutor(max_workers=5) as pool:
+        outcomes = list(pool.map(redeem_worker, range(5)))
+
+    assert outcomes.count("ok") == 1
+    assert outcomes.count("insufficient") == 4
+    acct.refresh_from_db()
+    assert acct.miles_balance == 1000
+
+
+@requires_postgres
+@pytest.mark.django_db(transaction=True)
+def test_pg_concurrent_roundtrip_booking_and_flight_cancel_deadlock_free():
+    """Parallel round-trip create_booking + cancel_flight_and_refund must complete with 0 deadlocks."""
+    from apps.flights.services import cancel_flight_and_refund
+
+    _jfk, _lhr, eco, _p1, _p2, f_out, f_ret = _make_fleet_and_opposite_flights()
+    barrier = threading.Barrier(5)
+    unexpected_errors: list[Exception] = []
+
+    def worker(idx: int) -> str:
+        try:
+            barrier.wait(timeout=10)
+            if idx == 0:
+                cancel_flight_and_refund(f_out.id)
+                return "cancelled"
+            create_booking(
+                flight_id=f_out.id,
+                seat_type_id=eco.id,
+                return_flight_id=f_ret.id,
+                return_seat_type_id=eco.id,
+                contact_email=f"rt.race.{idx}.{uuid.uuid4().hex[:6]}@example.com",
+                passengers_data=[
+                    {"first_name": f"RT{idx}", "last_name": "Race", "document_number": f"RTR{idx}"}
+                ],
+            )
+            return "booked"
+        except DomainValidationError:
+            return "rejected_cancelled"
+        except Exception as exc:  # pragma: no cover - surfaced below
+            unexpected_errors.append(exc)
+            raise
+        finally:
+            connections.close_all()
+
+    with ThreadPoolExecutor(max_workers=5) as pool:
+        outcomes = list(pool.map(worker, range(5)))
+
+    assert not unexpected_errors, f"Deadlock or unexpected concurrency error: {unexpected_errors}"
+    assert "cancelled" in outcomes
+    f_out.refresh_from_db()
+    assert f_out.status == FlightStatus.CANCELLED
+
+
+@pytest.mark.django_db(transaction=True)
+def test_non_eager_celery_rollback_skips_cancel_email_and_stripe_refund():
+    """Rolled-back cancel_flight_and_refund MUST NOT enqueue cancellation email OR Stripe refund tasks."""
+    from apps.flights.services import cancel_flight_and_refund
+
+    _jfk, _lhr, eco, _p1, _p2, f_out, _f_ret = _make_fleet_and_opposite_flights()
+    user = User.objects.create_user(
+        email=f"cancel.rb.{uuid.uuid4().hex[:6]}@example.com",
+        password="Password123!",
+    )
+    booking = create_booking(
+        flight_id=f_out.id,
+        seat_type_id=eco.id,
+        contact_email=user.email,
+        passengers_data=[
+            {"first_name": "Cancel", "last_name": "Rollback", "document_number": "CRB1"}
+        ],
+        authenticated_user=user,
+    )
+    pay = Payment.objects.create(
+        booking=booking,
+        user=user,
+        transaction_id=f"pi_rb_{uuid.uuid4().hex[:8]}",
+        provider="stripe",
+        amount=booking.total_amount,
+        status=PaymentStatus.SUCCEEDED,
+    )
+    finalize_paid_booking(booking, pay)
+
+    with (
+        override_settings(CELERY_TASK_ALWAYS_EAGER=False),
+        patch("apps.flights.services.send_flight_cancellation_email.delay") as mock_cancel_email,
+        patch("apps.payments.tasks.execute_stripe_refund.delay") as mock_stripe_rfd,
+    ):
+        with pytest.raises(RuntimeError, match="forced_cancel_rollback"):
+            with transaction.atomic():
+                cancel_flight_and_refund(f_out.id)
+                raise RuntimeError("forced_cancel_rollback")
+
+        assert mock_cancel_email.call_count == 0
+        assert mock_stripe_rfd.call_count == 0
+
+        # Commit cleanly -> both tasks enqueue strictly after commit!
+        cancel_flight_and_refund(f_out.id)
+        assert mock_cancel_email.call_count == 1
+        assert mock_stripe_rfd.call_count == 1

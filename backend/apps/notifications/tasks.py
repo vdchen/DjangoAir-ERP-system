@@ -214,13 +214,30 @@ def send_flight_cancellation_email(
     flight_number: str,
     booking_reference: str,
     refund_amount: str,
+    refund_destination: str = "cabinet_balance",
+    resolution_mode: str = "REFUND",
 ) -> dict:
     subject = f"DjangoAir Notice — Flight {flight_number} Cancelled"
+    if resolution_mode == "PASSENGER_CHOICE":
+        action_line = (
+            "Your ticket has been marked DISRUPTED. Please sign in to your Personal Cabinet to "
+            "choose either complimentary $0.00 same-route rebooking via the AI Disruption Copilot "
+            "or a 100% refund of the affected leg."
+        )
+    elif refund_destination == "stripe":
+        action_line = (
+            f"An automatic refund of ${refund_amount} has been initiated back to your original "
+            "Stripe payment method."
+        )
+    else:
+        action_line = (
+            f"An automatic refund of ${refund_amount} has been credited to your Personal Cabinet balance."
+        )
     body = (
         f"Hello,\n\n"
         f"We regret to inform you that flight {flight_number} (Booking {booking_reference}) "
         f"has been cancelled by airline operations.\n"
-        f"An automatic refund of ${refund_amount} has been credited to your Personal Cabinet balance.\n\n"
+        f"{action_line}\n\n"
         f"DjangoAir Operations"
     )
     try:
@@ -268,7 +285,7 @@ def send_departure_reminders() -> dict:
     upcoming_tickets = (
         Ticket.objects.filter(
             status__in=[TicketStatus.PAID, TicketStatus.CHECKED_IN],
-            booking__status=BookingStatus.PAID,
+            booking__status__in=[BookingStatus.PAID, BookingStatus.PARTIALLY_CANCELLED],
             flight__status=FlightStatus.SCHEDULED,
             flight__departure_time__gte=window_start,
             flight__departure_time__lte=window_end,

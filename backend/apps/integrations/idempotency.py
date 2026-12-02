@@ -88,10 +88,12 @@ def idempotent_endpoint(view_method):
             ).first()
             if existing is None:
                 # Rare race where a conflicting row was just deleted; fail fast so client retries safely
-                return Response(
+                resp = Response(
                     {"detail": "Concurrent request in progress for this Idempotency-Key; please retry."},
                     status=status.HTTP_409_CONFLICT,
                 )
+                resp["Retry-After"] = "1"
+                return resp
             if existing.request_hash != req_hash:
                 return Response(
                     {"detail": "Idempotency-Key was already used with a different request payload."},
@@ -113,15 +115,19 @@ def idempotent_endpoint(view_method):
                     existing.locked_until = lock_expiry
                     record = existing
                 else:
-                    return Response(
+                    resp = Response(
                         {"detail": "Request with this Idempotency-Key is currently in progress."},
                         status=status.HTTP_409_CONFLICT,
                     )
+                    resp["Retry-After"] = "1"
+                    return resp
             else:
-                return Response(
+                resp = Response(
                     {"detail": "Request with this Idempotency-Key is currently in progress."},
                     status=status.HTTP_409_CONFLICT,
                 )
+                resp["Retry-After"] = "1"
+                return resp
 
         try:
             response = view_method(self, request, *args, **kwargs)

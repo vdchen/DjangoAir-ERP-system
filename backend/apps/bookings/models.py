@@ -72,6 +72,7 @@ class Discount(models.Model):
 class BookingStatus(models.TextChoices):
     RESERVED = "RESERVED", "Reserved"
     PAID = "PAID", "Paid"
+    PARTIALLY_CANCELLED = "PARTIALLY_CANCELLED", "Partially Cancelled"
     CANCELLED = "CANCELLED", "Cancelled"
 
 
@@ -130,7 +131,10 @@ class Booking(models.Model):
         subtotal = Decimal("0.00")
         for ticket in self.tickets.exclude(status=TicketStatus.CANCELLED):
             subtotal += ticket.base_fare + ticket.options_total + ticket.luggage_fee
-        if freeze_discount or (self.status == BookingStatus.PAID and self.discount_amount > 0):
+        if freeze_discount or (
+            self.status in (BookingStatus.PAID, BookingStatus.PARTIALLY_CANCELLED)
+            and self.discount_amount > 0
+        ):
             # Never wipe an already-applied promo code when recalculating after check-in extras
             discount_amt = min(
                 Decimal(self.discount_amount or Decimal("0.00")).quantize(Decimal("0.01")),
@@ -169,7 +173,14 @@ class TicketStatus(models.TextChoices):
     PAID = "PAID", "Paid"
     CHECKED_IN = "CHECKED_IN", "Checked In"
     BOARDED = "BOARDED", "Boarded"
+    DISRUPTED = "DISRUPTED", "Disrupted"
     CANCELLED = "CANCELLED", "Cancelled"
+
+
+class DisruptionResolution(models.TextChoices):
+    NONE = "NONE", "None"
+    REFUNDED = "REFUNDED", "Refunded"
+    REBOOKED = "REBOOKED", "Rebooked"
 
 
 class Ticket(models.Model):
@@ -187,6 +198,22 @@ class Ticket(models.Model):
     luggage_fee = models.DecimalField(max_digits=10, decimal_places=2, default=Decimal("0.00"))
     status = models.CharField(
         max_length=20, choices=TicketStatus.choices, default=TicketStatus.RESERVED, db_index=True
+    )
+    disruption_resolution = models.CharField(
+        max_length=16,
+        choices=DisruptionResolution.choices,
+        default=DisruptionResolution.NONE,
+    )
+    refunded_amount = models.DecimalField(
+        max_digits=10, decimal_places=2, default=Decimal("0.00")
+    )
+    rebooked_to_booking = models.ForeignKey(
+        Booking,
+        on_delete=models.SET_NULL,
+        null=True,
+        blank=True,
+        related_name="rebooked_from_tickets",
+        db_index=False,
     )
     checked_in_at = models.DateTimeField(null=True, blank=True)
     checked_in_by = models.ForeignKey(
@@ -209,6 +236,7 @@ class Ticket(models.Model):
         ordering = ["flight__departure_time", "ticket_code"]
         indexes = [
             models.Index(fields=["flight", "status"], name="idx_ticket_flight_status"),
+            models.Index(fields=["rebooked_to_booking"], name="idx_ticket_rebooked_booking"),
         ]
         constraints = [
             models.UniqueConstraint(
@@ -227,6 +255,10 @@ class Ticket(models.Model):
             models.CheckConstraint(
                 condition=models.Q(luggage_fee__gte=Decimal("0.00")),
                 name="chk_ticket_luggage_fee_nonneg",
+            ),
+            models.CheckConstraint(
+                condition=models.Q(refunded_amount__gte=Decimal("0.00")),
+                name="chk_ticket_refunded_amount_nonneg",
             ),
         ]
 

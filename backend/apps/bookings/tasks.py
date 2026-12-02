@@ -15,13 +15,16 @@ from .models import Booking, BookingStatus, TicketStatus
 def expire_unpaid_bookings(ttl_minutes: int | None = None) -> dict:
     """Celery Beat task auto-expiring unpaid RESERVED bookings older than 15 minutes and refunding redeemed miles."""
     from apps.loyalty.services import refund_redeemed_miles_for_booking
+    from apps.payments.models import Payment, PaymentStatus
 
     effective_ttl = (
         ttl_minutes
         if ttl_minutes is not None
         else int(getattr(settings, "UNPAID_BOOKING_TTL_MINUTES", 15))
     )
-    cutoff = timezone.now() - timedelta(minutes=effective_ttl)
+    now = timezone.now()
+    cutoff = now - timedelta(minutes=effective_ttl)
+    recent_payment_cutoff = now - timedelta(minutes=5)
     expired_refs: list[str] = []
     miles_refunded_total = 0
 
@@ -32,6 +35,12 @@ def expire_unpaid_bookings(ttl_minutes: int | None = None) -> dict:
             .order_by("id")
         )
         for booking in stale_bookings:
+            if Payment.objects.filter(
+                booking=booking,
+                status=PaymentStatus.PENDING,
+                created_at__gte=recent_payment_cutoff,
+            ).exists():
+                continue
             booking.status = BookingStatus.CANCELLED
             booking.save(update_fields=["status"])
             booking.tickets.exclude(status=TicketStatus.CANCELLED).update(

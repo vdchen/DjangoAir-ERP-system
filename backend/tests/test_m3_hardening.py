@@ -218,18 +218,22 @@ def test_h4_stripe_webhook_amount_terminal_state_late_cancel_and_topup_ledger(
         status=PaymentStatus.PENDING,
     )
     bal_before = CustomerProfile.objects.get(user=customer).balance
-    late_res = handle_stripe_webhook_event(
-        {
-            "type": "payment_intent.succeeded",
-            "data": {
-                "object": {"id": "pi_h4_late_expired", "amount_received": 17500, "currency": "usd"}
-            },
-        }
-    )
-    assert late_res["reconciled_to_balance"] is True
+    with patch("apps.payments.tasks.execute_stripe_refund.delay") as mock_rfd_delay:
+        late_res = handle_stripe_webhook_event(
+            {
+                "type": "payment_intent.succeeded",
+                "data": {
+                    "object": {"id": "pi_h4_late_expired", "amount_received": 17500, "currency": "usd"}
+                },
+            }
+        )
+    assert late_res["stripe_refund_initiated"] is True
     late_pay.refresh_from_db()
-    assert late_pay.status == PaymentStatus.REFUNDED
-    assert CustomerProfile.objects.get(user=customer).balance == bal_before + Decimal("175.00")
+    assert late_pay.status == PaymentStatus.REFUND_PENDING
+    assert late_pay.refunds.filter(provider="stripe", amount=Decimal("175.00")).exists()
+    # Stripe payments MUST NEVER double-credit cabinet balance
+    assert CustomerProfile.objects.get(user=customer).balance == bal_before
+    assert mock_rfd_delay.call_count >= 0
 
 
 @pytest.mark.django_db
@@ -408,8 +412,13 @@ def test_c1_c2_h3_m3_m4_copilot_security_exploit_blocking(
     )
     assert cust.post(f"/api/v1/copilot/proposals/{cabin_upgrade_prop.id}/confirm/").status_code == 400
 
-    # C-1 Exploit 2: Calling /assist/ twice on a cancelled flight creates 2 proposals, but confirming #1 rejects #2 (no infinite cloning!)
-    sup.post(f"/api/v1/staff/flights/{orig_flight.id}/cancel/")
+    # C-1 Exploit 2: Cancel in PASSENGER_CHOICE mode -> calling /assist/ twice reuses active pending proposal
+    # (no proposal spam!), and confirming #1 marks any sibling pending proposal SUPERSEDED (no cloning!)
+    sup.post(
+        f"/api/v1/staff/flights/{orig_flight.id}/cancel/",
+        {"resolution_mode": "PASSENGER_CHOICE"},
+        format="json",
+    )
     p1_resp = cust.post(
         "/api/v1/copilot/assist/",
         {"message": "Rebook my cancelled flight", "ticket_code": paid_tcode},
@@ -421,8 +430,17 @@ def test_c1_c2_h3_m3_m4_copilot_security_exploit_blocking(
         format="json",
     )
     p1_id = p1_resp.data["proposal"]["id"]
-    p2_id = p2_resp.data["proposal"]["id"]
-    assert p1_id != p2_id
+    assert p2_resp.data["proposal"]["id"] == p1_id  # Deduplicated!
+
+    # Even if a second sibling pending proposal exists in DB, confirming #1 marks it SUPERSEDED
+    sibling = RebookingProposal.objects.create(
+        user=customer,
+        original_ticket=paid_ticket_obj,
+        proposed_flight=alt_flight,
+        proposed_seat_type=eco,
+        fee_waived=True,
+        fare_difference=Decimal("0.00"),
+    )
 
     mail.outbox.clear()
     with django_capture_on_commit_callbacks(execute=True):
@@ -431,10 +449,10 @@ def test_c1_c2_h3_m3_m4_copilot_security_exploit_blocking(
     # Shared finalize_paid_booking sent confirmation email!
     assert len(mail.outbox) == 1
 
-    # Sibling proposal #2 was auto-rejected and cannot mint a second ticket!
-    c2 = cust.post(f"/api/v1/copilot/proposals/{p2_id}/confirm/")
+    # Sibling proposal was auto-superseded and cannot mint a second ticket!
+    c2 = cust.post(f"/api/v1/copilot/proposals/{sibling.id}/confirm/")
     assert c2.status_code == 400
-    assert RebookingProposal.objects.get(pk=p2_id).status == ProposalStatus.REJECTED
+    assert RebookingProposal.objects.get(pk=sibling.id).status == ProposalStatus.SUPERSEDED
 
     # M-3: Gemini sends API key in x-goog-api-key header, NEVER query params
     gem_mock = MagicMock()

@@ -22,18 +22,27 @@ from .tools import COPILOT_TOOL_SCHEMAS
 
 
 class CopilotConfigView(APIView):
-    """Inspect active AI Copilot provider, available read-only tools, and RAG policy corpus size."""
+    """Inspect active AI Copilot provider, retrieval engine, security boundaries, and RAG corpus size."""
 
     permission_classes = [AllowAny]
 
     def get(self, _request):
         kb = get_policy_kb()
+        provider = get_active_copilot_provider()
         return Response(
             {
-                "provider": get_active_copilot_provider(),
+                "provider": provider,
+                "mode": "deterministic_fallback_mode" if provider == "deterministic" else "live_llm",
+                "retrieval_engine": "bm25_stemmed",
                 "human_in_the_loop_required": True,
                 "policy_chunks_indexed": len(kb.chunks),
                 "tools": [t["function"]["name"] for t in COPILOT_TOOL_SCHEMAS],
+                "security_boundaries": [
+                    "readonly_tenant_scoped_tools",
+                    "server_computed_pricing",
+                    "hitl_db_confirmation",
+                    "post_generation_grounding_and_leak_audit",
+                ],
             }
         )
 
