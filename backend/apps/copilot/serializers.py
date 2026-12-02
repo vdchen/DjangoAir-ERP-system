@@ -56,5 +56,6 @@ class RebookingProposalSerializer(serializers.ModelSerializer):
             "tool_trace",
             "new_booking",
             "created_at",
+            "expires_at",
             "confirmed_at",
         ]

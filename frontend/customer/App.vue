@@ -42,6 +42,7 @@
         v-else
         :api="api"
         :prefill-email="prefillEmail"
+        :reset-params="resetParams"
       />
     </main>
 
@@ -72,7 +73,17 @@ export default {
       api: createApiClient("djangoair_customer_token"),
       activeView: "booking",
       prefillEmail: "",
+      resetParams: null,
     };
+  },
+  mounted() {
+    const params = new URLSearchParams(window.location.search);
+    const uid = params.get("uid");
+    const token = params.get("token");
+    if (uid && token) {
+      this.resetParams = { uid, token };
+      this.activeView = "cabinet";
+    }
   },
   methods: {
     openCabinetWithEmail(email) {

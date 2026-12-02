@@ -1,4 +1,8 @@
+import hashlib
+
+from django.core.cache import cache
 from django.db.models import Q
+from django.http import HttpResponse
 from django.shortcuts import get_object_or_404
 from django.utils import timezone
 from rest_framework import generics, status
@@ -9,10 +13,12 @@ from rest_framework.views import APIView
 from apps.accounts.models import CustomerProfile
 from apps.accounts.permissions import IsCheckInManagerOrAbove, IsGateManagerOrAbove
 from apps.accounts.serializers import UserSerializer
+from apps.flights.models import FlightStatus
 from apps.integrations.idempotency import idempotent_endpoint
 from apps.integrations.metrics import BOOKINGS_CREATED_TOTAL
+from apps.integrations.pagination import OptionalPageNumberPagination
 
-from .models import Booking, Discount, Ticket
+from .models import Booking, BookingStatus, Discount, Ticket, TicketStatus
 from .serializers import (
     BookingCreateSerializer,
     BookingSerializer,
@@ -22,6 +28,12 @@ from .serializers import (
     TicketSerializer,
 )
 from .services import create_booking, online_check_in, staff_board_passenger, staff_check_in
+from .tokens import can_access_booking, make_booking_access_token
+
+BOARDING_PASS_ALLOWED_STATUSES = frozenset(
+    {TicketStatus.PAID, TicketStatus.CHECKED_IN, TicketStatus.BOARDED}
+)
+BOARDING_PASS_PDF_CACHE_TTL = 300
 
 
 def _ticket_queryset():
@@ -69,11 +81,16 @@ class BookingCreateView(APIView):
             )
             .get(pk=booking.pk)
         )
-        return Response(BookingSerializer(booking).data, status=status.HTTP_201_CREATED)
+        payload = BookingSerializer(booking).data
+        payload["access_token"] = make_booking_access_token(booking.booking_reference)
+        return Response(payload, status=status.HTTP_201_CREATED)
 
 
 class BookingDetailView(APIView):
+    """Return booking details strictly to owner, Gate Manager+, or holder of signed guest access_token."""
+
     permission_classes = [AllowAny]
+    throttle_scope = "booking_lookup"
 
     def get(self, request, booking_reference: str):
         booking = get_object_or_404(
@@ -84,8 +101,18 @@ class BookingDetailView(APIView):
                 "tickets__seat_type",
                 "tickets__ticket_options__option",
             ),
-            booking_reference__iexact=booking_reference,
+            booking_reference=booking_reference.strip().upper(),
         )
+        if not can_access_booking(request, booking):
+            err_status = (
+                status.HTTP_403_FORBIDDEN
+                if request.user and request.user.is_authenticated
+                else status.HTTP_401_UNAUTHORIZED
+            )
+            return Response(
+                {"detail": "Authentication or valid booking access_token is required."},
+                status=err_status,
+            )
         return Response(BookingSerializer(booking).data)
 
 
@@ -97,10 +124,10 @@ class ValidateDiscountView(APIView):
 
         serializer = DiscountValidateSerializer(data=request.data)
         serializer.is_valid(raise_exception=True)
-        code = serializer.validated_data["code"].strip()
+        code = serializer.validated_data["code"].strip().upper()
         subtotal = serializer.validated_data["subtotal"]
         try:
-            discount = Discount.objects.get(code__iexact=code)
+            discount = Discount.objects.get(code=code)
         except Discount.DoesNotExist:
             return Response(
                 {"valid": False, "detail": "Promo code not found."},
@@ -144,9 +171,17 @@ class CabinetOverviewView(APIView):
     def get(self, request):
         profile, _ = CustomerProfile.objects.get_or_create(user=request.user)
         now = timezone.now()
+        try:
+            limit = max(1, min(int(request.query_params.get("limit", "100")), 200))
+        except (TypeError, ValueError):
+            limit = 100
         tickets = _ticket_queryset().filter(booking__user=request.user)
-        upcoming = tickets.filter(flight__departure_time__gte=now).order_by("flight__departure_time")
-        previous = tickets.filter(flight__departure_time__lt=now).order_by("-flight__departure_time")
+        upcoming = tickets.filter(flight__departure_time__gte=now).order_by("flight__departure_time")[
+            :limit
+        ]
+        previous = tickets.filter(flight__departure_time__lt=now).order_by("-flight__departure_time")[
+            :limit
+        ]
         return Response(
             {
                 "user": UserSerializer(request.user).data,
@@ -167,31 +202,60 @@ class CabinetOnlineCheckInView(APIView):
 
 
 class CabinetBoardingPassPdfView(APIView):
-    """Download a printable PDF boarding pass with embedded QR code for an owned ticket."""
+    """Download a printable PDF boarding pass with embedded QR code for a paid, active owned ticket."""
 
     permission_classes = [IsAuthenticated]
 
     def get(self, request, ticket_code: str):
-        from django.http import HttpResponse
-
         from .pdf import generate_boarding_pass_pdf
 
         ticket = get_object_or_404(
             _ticket_queryset(),
-            ticket_code__iexact=ticket_code.strip(),
+            ticket_code=ticket_code.strip().upper(),
             booking__user=request.user,
         )
-        pdf_bytes = generate_boarding_pass_pdf(ticket)
-        response = HttpResponse(pdf_bytes, content_type="application/pdf")
+        # M-5: Refuse boarding pass generation for unpaid RESERVED, CANCELLED tickets or cancelled flights
+        if (
+            ticket.booking.status != BookingStatus.PAID
+            or ticket.status not in BOARDING_PASS_ALLOWED_STATUSES
+            or ticket.flight.status == FlightStatus.CANCELLED
+        ):
+            return Response(
+                {
+                    "detail": (
+                        "Boarding pass PDF is only available for paid, active tickets on non-cancelled flights."
+                    )
+                },
+                status=status.HTTP_400_BAD_REQUEST,
+            )
+
+        fingerprint = (
+            f"{ticket.ticket_code}:{ticket.status}:{ticket.seat_number}:"
+            f"{ticket.flight.gate}:{ticket.flight.departure_time.isoformat()}"
+        )
+        etag = hashlib.sha256(fingerprint.encode("utf-8")).hexdigest()[:24]
+        if request.headers.get("If-None-Match") == f'"{etag}"':
+            return HttpResponse(status=status.HTTP_304_NOT_MODIFIED)
+
+        cache_key = f"djangoair:pdf:bp:{etag}"
+        pdf_bytes = cache.get(cache_key)
+        if not isinstance(pdf_bytes, (bytes, bytearray)):
+            pdf_bytes = generate_boarding_pass_pdf(ticket)
+            cache.set(cache_key, pdf_bytes, timeout=BOARDING_PASS_PDF_CACHE_TTL)
+
+        response = HttpResponse(bytes(pdf_bytes), content_type="application/pdf")
         response["Content-Disposition"] = (
             f'attachment; filename="boarding-pass-{ticket.ticket_code}.pdf"'
         )
+        response["ETag"] = f'"{etag}"'
+        response["Cache-Control"] = f"private, max-age={BOARDING_PASS_PDF_CACHE_TTL}"
         return response
 
 
 class StaffTicketListView(generics.ListAPIView):
     permission_classes = [IsGateManagerOrAbove]
     serializer_class = TicketSerializer
+    pagination_class = OptionalPageNumberPagination
 
     def get_queryset(self):
         qs = _ticket_queryset().order_by("-booking__created_at")
@@ -203,14 +267,23 @@ class StaffTicketListView(generics.ListAPIView):
                 | Q(flight__flight_number__icontains=q)
                 | Q(passenger__last_name__icontains=q)
             )
-        return qs[:50]
+        return qs
+
+    def list(self, request, *args, **kwargs):
+        queryset = self.filter_queryset(self.get_queryset())
+        page = self.paginate_queryset(queryset)
+        if page is not None:
+            serializer = self.get_serializer(page, many=True)
+            return self.get_paginated_response(serializer.data)
+        serializer = self.get_serializer(queryset[:100], many=True)
+        return Response(serializer.data)
 
 
 class StaffTicketDetailView(APIView):
     permission_classes = [IsGateManagerOrAbove]
 
     def get(self, request, ticket_code: str):
-        ticket = get_object_or_404(_ticket_queryset(), ticket_code__iexact=ticket_code.strip())
+        ticket = get_object_or_404(_ticket_queryset(), ticket_code=ticket_code.strip().upper())
         return Response(TicketSerializer(ticket).data)
 
 

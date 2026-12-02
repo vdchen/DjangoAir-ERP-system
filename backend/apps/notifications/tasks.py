@@ -1,22 +1,40 @@
 import logging
 import smtplib
+from datetime import timedelta
 
 from celery import shared_task
 from django.conf import settings
 from django.core.mail import EmailMessage, send_mail
+from django.utils import timezone
 
 from .models import EmailLog
 
 logger = logging.getLogger(__name__)
 
 
-@shared_task(name="notifications.send_booking_confirmation_email")
+def _should_retry_smtp(task_self, exc: Exception) -> bool:
+    """Retry transient SMTP/network errors when running inside a real Celery worker."""
+    if not isinstance(exc, (smtplib.SMTPException, OSError)):
+        return False
+    if getattr(settings, "CELERY_TASK_ALWAYS_EAGER", False):
+        return False
+    req = getattr(task_self, "request", None)
+    if not req or not getattr(req, "id", None):
+        return False
+    return int(getattr(req, "retries", 0)) < int(getattr(task_self, "max_retries", 0))
+
+
+@shared_task(bind=True, max_retries=3, name="notifications.send_booking_confirmation_email")
 def send_booking_confirmation_email(
+    self,
     booking_id: str,
     generated_password: str | None = None,
     invoice_number: str | None = None,
+    *,
+    password_setup_uid: str | None = None,
+    password_setup_token: str | None = None,
 ) -> dict:
-    from apps.bookings.models import Booking
+    from apps.bookings.models import Booking, TicketStatus
     from apps.bookings.pdf import generate_boarding_pass_pdf, generate_invoice_pdf
 
     booking = (
@@ -40,7 +58,8 @@ def send_booking_confirmation_email(
         "=== TICKETS ===",
     ]
 
-    for ticket in booking.tickets.all():
+    active_tickets = [t for t in booking.tickets.all() if t.status != TicketStatus.CANCELLED]
+    for ticket in active_tickets:
         flight = ticket.flight
         opts = ", ".join(
             f"{to.option.name} (${to.unit_price})" for to in ticket.ticket_options.all()
@@ -60,6 +79,7 @@ def send_booking_confirmation_email(
             f"Invoice Number: {invoice_number or 'N/A'}",
             f"Subtotal: ${booking.subtotal_amount}",
             f"Discount: -${booking.discount_amount}",
+            f"Miles Discount: -${booking.miles_discount_amount}",
             f"Total Paid: ${booking.total_amount}",
             "",
             "=== PERSONAL CABINET ===",
@@ -67,7 +87,13 @@ def send_booking_confirmation_email(
         ]
     )
 
-    if generated_password:
+    if password_setup_uid and password_setup_token:
+        setup_url = (
+            f"{settings.FRONTEND_BASE_URL}/#/set-password"
+            f"?uid={password_setup_uid}&token={password_setup_token}"
+        )
+        lines.append(f"Set Your Password: {setup_url}")
+    elif generated_password:
         lines.append(f"Temporary Password: {generated_password}")
     else:
         lines.append("Password: Use your existing Personal Cabinet password.")
@@ -76,9 +102,12 @@ def send_booking_confirmation_email(
         "Your QR Boarding Pass(es) and itemized Invoice PDF are attached to this email."
     )
     body = "\n".join(lines)
-    redacted_preview = (
-        body.replace(generated_password, "[REDACTED]") if generated_password else body
-    )[:1000]
+    redacted_preview = body
+    if generated_password:
+        redacted_preview = redacted_preview.replace(generated_password, "[REDACTED]")
+    if password_setup_token:
+        redacted_preview = redacted_preview.replace(password_setup_token, "[REDACTED_TOKEN]")
+    redacted_preview = redacted_preview[:1000]
     subject = f"DjangoAir Tickets & Bill — Booking {booking.booking_reference}"
 
     try:
@@ -88,12 +117,15 @@ def send_booking_confirmation_email(
             from_email=settings.DEFAULT_FROM_EMAIL,
             to=[booking.contact_email],
         )
-        for ticket in booking.tickets.all():
+        for ticket in active_tickets:
             pdf_bytes = generate_boarding_pass_pdf(ticket)
             email_msg.attach(
                 f"boarding-pass-{ticket.ticket_code}.pdf", pdf_bytes, "application/pdf"
             )
-        payment = booking.payments.filter(invoice_number=invoice_number).first() or booking.payments.first()
+        payment = (
+            booking.payments.filter(invoice_number=invoice_number).first()
+            or booking.payments.first()
+        )
         if payment:
             inv_bytes = generate_invoice_pdf(payment)
             email_msg.attach(
@@ -110,6 +142,9 @@ def send_booking_confirmation_email(
         )
         return {"status": "sent", "recipient": booking.contact_email}
     except (smtplib.SMTPException, OSError, RuntimeError) as exc:
+        if _should_retry_smtp(self, exc):
+            countdown = min(300, 10 * (2**self.request.retries))
+            raise self.retry(exc=exc, countdown=countdown)
         logger.exception("Failed sending booking confirmation email for %s", booking_id)
         EmailLog.objects.create(
             recipient=booking.contact_email,
@@ -122,8 +157,59 @@ def send_booking_confirmation_email(
         return {"status": "failed", "error": str(exc)}
 
 
-@shared_task(name="notifications.send_flight_cancellation_email")
+@shared_task(bind=True, max_retries=3, name="notifications.send_password_reset_email")
+def send_password_reset_email(self, user_id: str, uid: str, token: str) -> dict:
+    """Send a one-time signed password reset link without persisting the raw token in EmailLog."""
+    from apps.accounts.models import User
+
+    user = User.objects.filter(pk=user_id, is_active=True).first()
+    if not user:
+        return {"status": "skipped", "reason": "user_not_found"}
+
+    reset_url = f"{settings.FRONTEND_BASE_URL}/#/set-password?uid={uid}&token={token}"
+    subject = "DjangoAir — Reset Your Personal Cabinet Password"
+    body = (
+        f"Hello {user.full_name},\n\n"
+        f"Use the one-time link below to set or reset your DjangoAir password:\n"
+        f"{reset_url}\n\n"
+        f"If you did not request this, you can safely ignore this email.\n"
+    )
+    redacted_preview = body.replace(token, "[REDACTED_TOKEN]")[:1000]
+    try:
+        send_mail(
+            subject=subject,
+            message=body,
+            from_email=settings.DEFAULT_FROM_EMAIL,
+            recipient_list=[user.email],
+            fail_silently=False,
+        )
+        EmailLog.objects.create(
+            recipient=user.email,
+            subject=subject,
+            template_type="PASSWORD_RESET",
+            body_preview=redacted_preview,
+            status=EmailLog.Status.SENT,
+        )
+        return {"status": "sent", "recipient": user.email}
+    except (smtplib.SMTPException, OSError, RuntimeError) as exc:
+        if _should_retry_smtp(self, exc):
+            countdown = min(300, 10 * (2**self.request.retries))
+            raise self.retry(exc=exc, countdown=countdown)
+        logger.exception("Failed sending password reset email for user %s", user_id)
+        EmailLog.objects.create(
+            recipient=user.email,
+            subject=subject,
+            template_type="PASSWORD_RESET",
+            body_preview=redacted_preview,
+            status=EmailLog.Status.FAILED,
+            error_message=str(exc),
+        )
+        return {"status": "failed", "error": str(exc)}
+
+
+@shared_task(bind=True, max_retries=3, name="notifications.send_flight_cancellation_email")
 def send_flight_cancellation_email(
+    self,
     recipient: str,
     flight_number: str,
     booking_reference: str,
@@ -154,6 +240,9 @@ def send_flight_cancellation_email(
         )
         return {"status": "sent", "recipient": recipient}
     except (smtplib.SMTPException, OSError, RuntimeError) as exc:
+        if _should_retry_smtp(self, exc):
+            countdown = min(300, 10 * (2**self.request.retries))
+            raise self.retry(exc=exc, countdown=countdown)
         logger.exception("Failed sending flight cancellation email to %s", recipient)
         EmailLog.objects.create(
             recipient=recipient,
@@ -168,45 +257,56 @@ def send_flight_cancellation_email(
 
 @shared_task(name="notifications.send_departure_reminders")
 def send_departure_reminders() -> dict:
-    """Celery Beat task sending exact-once 24-hour departure reminder emails for PAID bookings."""
-    from datetime import timedelta
-
-    from django.utils import timezone
-
-    from apps.bookings.models import Booking, BookingStatus, TicketStatus
+    """Celery Beat task sending per-leg exact-once 24h departure reminders for active PAID tickets."""
+    from apps.bookings.models import BookingStatus, Ticket, TicketStatus
+    from apps.flights.models import FlightStatus
 
     now = timezone.now()
     window_start = now + timedelta(hours=23)
     window_end = now + timedelta(hours=25)
 
-    upcoming_bookings = (
-        Booking.objects.filter(
-            status=BookingStatus.PAID,
-            tickets__flight__departure_time__gte=window_start,
-            tickets__flight__departure_time__lte=window_end,
+    upcoming_tickets = (
+        Ticket.objects.filter(
+            status__in=[TicketStatus.PAID, TicketStatus.CHECKED_IN],
+            booking__status=BookingStatus.PAID,
+            flight__status=FlightStatus.SCHEDULED,
+            flight__departure_time__gte=window_start,
+            flight__departure_time__lte=window_end,
         )
-        .exclude(tickets__status=TicketStatus.CANCELLED)
-        .distinct()
-        .prefetch_related("tickets__flight__origin", "tickets__flight__destination")
+        .select_related("booking", "flight__origin", "flight__destination")
+        .order_by("flight__departure_time", "booking_id")
+    )
+
+    # Deduplicate to one reminder per (booking_id, flight_id) so round-trip legs each get their own reminder
+    legs_to_remind: dict[tuple, tuple] = {}
+    for ticket in upcoming_tickets:
+        leg_key = (ticket.booking_id, ticket.flight_id)
+        if leg_key not in legs_to_remind:
+            subject = (
+                f"DjangoAir 24h Flight Reminder — {ticket.flight.flight_number} "
+                f"(Booking {ticket.booking.booking_reference})"
+            )
+            legs_to_remind[leg_key] = (ticket.booking, ticket.flight, subject)
+
+    if not legs_to_remind:
+        return {"sent": 0, "skipped": 0}
+
+    candidate_subjects = [entry[2] for entry in legs_to_remind.values()]
+    already_sent_subjects = set(
+        EmailLog.objects.filter(
+            template_type="DEPARTURE_REMINDER_24H",
+            status=EmailLog.Status.SENT,
+            subject__in=candidate_subjects,
+        ).values_list("subject", flat=True)
     )
 
     sent = 0
     skipped = 0
-    for booking in upcoming_bookings:
-        subject = f"DjangoAir 24h Flight Reminder — Booking {booking.booking_reference}"
-        already_sent = EmailLog.objects.filter(
-            template_type="DEPARTURE_REMINDER_24H",
-            subject=subject,
-            status=EmailLog.Status.SENT,
-        ).exists()
-        if already_sent:
+    for booking, flight, subject in legs_to_remind.values():
+        if subject in already_sent_subjects:
             skipped += 1
             continue
 
-        first_ticket = booking.tickets.exclude(status=TicketStatus.CANCELLED).first()
-        if not first_ticket:
-            continue
-        flight = first_ticket.flight
         body = (
             f"Hello,\n\n"
             f"Reminder: your DjangoAir flight {flight.flight_number} "
@@ -230,9 +330,14 @@ def send_departure_reminders() -> dict:
                 body_preview=body[:1000],
                 status=EmailLog.Status.SENT,
             )
+            already_sent_subjects.add(subject)
             sent += 1
         except (smtplib.SMTPException, OSError, RuntimeError) as exc:
-            logger.exception("Failed sending 24h reminder for %s", booking.booking_reference)
+            logger.exception(
+                "Failed sending 24h reminder for %s (%s)",
+                booking.booking_reference,
+                flight.flight_number,
+            )
             EmailLog.objects.create(
                 recipient=booking.contact_email,
                 subject=subject,

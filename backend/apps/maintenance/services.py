@@ -1,20 +1,19 @@
+from http import HTTPStatus
+
 from django.db import transaction
-from django.shortcuts import get_object_or_404
 from django.utils import timezone
-from rest_framework import status
 
 from apps.accounts.models import User
 from apps.fleet.models import Airplane, AirplaneOperationalStatus
 from apps.integrations.events import publish_domain_event
+from apps.integrations.exceptions import DomainError, DomainNotFoundError, get_or_not_found
 
 from .models import MaintenanceLog, MaintenanceSeverity, MaintenanceStatus
 
 
-class MaintenanceActionError(Exception):
-    def __init__(self, detail: str, *, status_code: int = status.HTTP_400_BAD_REQUEST):
-        super().__init__(detail)
-        self.detail = detail
-        self.status_code = status_code
+class MaintenanceActionError(DomainError):
+    def __init__(self, detail: str, *, status_code: int = int(HTTPStatus.BAD_REQUEST)):
+        super().__init__(detail, status_code=status_code)
 
 
 def _sync_airplane_status_from_open_logs(airplane: Airplane) -> str:
@@ -46,7 +45,11 @@ def create_maintenance_log(
     actor: User | None = None,
 ) -> MaintenanceLog:
     """Create a MaintenanceLog and atomically update aircraft airworthiness status."""
-    airplane = get_object_or_404(Airplane.objects.select_for_update(), pk=airplane_id)
+    airplane = get_or_not_found(
+        Airplane.objects.select_for_update(of=("self",)),
+        detail="Airplane not found.",
+        pk=airplane_id,
+    )
     now = timezone.now()
     log = MaintenanceLog.objects.create(
         airplane=airplane,
@@ -74,9 +77,22 @@ def create_maintenance_log(
 
 @transaction.atomic
 def complete_maintenance_log(*, log_id) -> MaintenanceLog:
-    """Complete a MaintenanceLog and restore aircraft to ACTIVE once no open logs remain."""
-    log = get_object_or_404(
-        MaintenanceLog.objects.select_for_update().select_related("airplane"),
+    """Complete a MaintenanceLog and restore aircraft to ACTIVE following canonical Airplane -> MaintenanceLog lock order."""
+    airplane_id = (
+        MaintenanceLog.objects.filter(pk=log_id).values_list("airplane_id", flat=True).first()
+    )
+    if airplane_id is None:
+        raise DomainNotFoundError("Maintenance log not found.")
+
+    # Canonical lock order: Airplane -> MaintenanceLog (prevents deadlock with create_maintenance_log)
+    airplane = get_or_not_found(
+        Airplane.objects.select_for_update(of=("self",)),
+        detail="Airplane not found.",
+        pk=airplane_id,
+    )
+    log = get_or_not_found(
+        MaintenanceLog.objects.select_for_update(of=("self",)),
+        detail="Maintenance log not found.",
         pk=log_id,
     )
     if log.status == MaintenanceStatus.COMPLETED:
@@ -86,7 +102,6 @@ def complete_maintenance_log(*, log_id) -> MaintenanceLog:
     log.completed_at = timezone.now()
     log.save(update_fields=["status", "completed_at"])
 
-    airplane = Airplane.objects.select_for_update().get(pk=log.airplane_id)
     prev_status = airplane.operational_status
     new_status = _sync_airplane_status_from_open_logs(airplane)
     if prev_status != AirplaneOperationalStatus.ACTIVE and new_status == AirplaneOperationalStatus.ACTIVE:
@@ -105,7 +120,11 @@ def complete_maintenance_log(*, log_id) -> MaintenanceLog:
 @transaction.atomic
 def set_airplane_operational_status(*, airplane_id, operational_status: str) -> Airplane:
     """Allow a Supervisor to explicitly ground or return an aircraft to service."""
-    airplane = get_object_or_404(Airplane.objects.select_for_update(), pk=airplane_id)
+    airplane = get_or_not_found(
+        Airplane.objects.select_for_update(of=("self",)),
+        detail="Airplane not found.",
+        pk=airplane_id,
+    )
     airplane.operational_status = operational_status
     airplane.save(update_fields=["operational_status"])
     event_name = (

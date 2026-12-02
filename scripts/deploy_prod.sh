@@ -1,15 +1,18 @@
 #!/usr/bin/env bash
 # =============================================================================
-# DjangoAir ERP — Idempotent Production Release & Rollout Script
+# DjangoAir ERP — Idempotent Production Release & Rollback Script (v1.3+)
 #
 # Usage (manual or invoked by GitHub Actions CD over SSH):
 #   ./scripts/deploy_prod.sh
-#   IMAGE_TAG=v1.2.0 ./scripts/deploy_prod.sh
+#   IMAGE_TAG=sha-abc1234 ./scripts/deploy_prod.sh
 #   ENABLE_OBSERVABILITY=true ./scripts/deploy_prod.sh
 #
-# Expects:
-#   - .env.prod in the repository root (copied & configured from .env.prod.example)
-#   - TLS certs in ${TLS_CERT_DIR:-./certs}/{fullchain.pem,privkey.pem}
+# Features:
+#   - Pre-flight validation of all mandatory v1.3 secrets (fail-fast before pull)
+#   - Single-shot pre-rollout `manage.py migrate --noinput` (zero N-replica race)
+#   - Keeps hardened mobile_ws & webhook_mock running; does NOT spawn always-on
+#     postgres_backup daemon (handled at 03:00 UTC by host systemd timer / cron)
+#   - Automatic rollback to .last_good_image_tag if readiness check fails
 # =============================================================================
 set -euo pipefail
 
@@ -44,15 +47,33 @@ IMAGE_TAG="${IMAGE_TAG:-latest}"
 ENABLE_OBSERVABILITY="${ENABLE_OBSERVABILITY:-false}"
 TLS_CERT_DIR="${TLS_CERT_DIR:-./certs}"
 DOMAIN_NAME="${DOMAIN_NAME:-}"
+LAST_GOOD_FILE="${APP_DIR}/.last_good_image_tag"
+PREVIOUS_GOOD_TAG=""
+if [ -f "${LAST_GOOD_FILE}" ]; then
+  PREVIOUS_GOOD_TAG="$(tr -d '[:space:]' < "${LAST_GOOD_FILE}")"
+fi
 
-# Guard against deploying with placeholder secrets
-for required_var in DJANGO_SECRET_KEY POSTGRES_PASSWORD; do
+# Guard against deploying with missing, default, or placeholder secrets
+for required_var in \
+  DJANGO_SECRET_KEY \
+  POSTGRES_PASSWORD \
+  REDIS_PASSWORD \
+  WEBHOOK_DEFAULT_SECRET \
+  FLASK_SECRET_KEY \
+  STRIPE_SECRET_KEY \
+  STRIPE_WEBHOOK_SECRET \
+  STRIPE_PUBLISHABLE_KEY; do
   val="${!required_var:-}"
-  if [ -z "${val}" ] || [[ "${val}" == CHANGE_ME* ]]; then
-    echo "ERROR: ${required_var} is missing or still set to a CHANGE_ME placeholder in ${ENV_FILE}." >&2
+  if [ -z "${val}" ] || [[ "${val}" == CHANGE_ME* ]] || [[ "${val}" == djangoair-insecure* ]]; then
+    echo "ERROR: ${required_var} is missing or still set to a placeholder in ${ENV_FILE}." >&2
     exit 1
   fi
 done
+
+if [ "${PAYMENT_PROVIDER:-emulated}" != "stripe" ]; then
+  echo "ERROR: PAYMENT_PROVIDER must be 'stripe' in production (found '${PAYMENT_PROVIDER:-unset}')." >&2
+  exit 1
+fi
 
 if [ ! -f "${TLS_CERT_DIR}/fullchain.pem" ] || [ ! -f "${TLS_CERT_DIR}/privkey.pem" ]; then
   echo "ERROR: TLS certificates missing in ${TLS_CERT_DIR}. Run scripts/init_tls_certbot.sh first." >&2
@@ -63,64 +84,72 @@ COMPOSE_ARGS=(
   --env-file "${ENV_FILE}"
   -f docker-compose.yml
   -f docker-compose.prod.yml
-  --profile backups
 )
 if [ "${ENABLE_OBSERVABILITY}" = "true" ] || [ "${ENABLE_OBSERVABILITY}" = "1" ]; then
   COMPOSE_ARGS+=(--profile observability)
 fi
 
-echo "==> [1/4] Pulling GHCR images (IMAGE_TAG=${IMAGE_TAG}, observability=${ENABLE_OBSERVABILITY})..."
-docker compose "${COMPOSE_ARGS[@]}" pull
-
-echo "==> [2/4] Starting data, backend, Celery, mock, and backup services..."
-UPSTREAM_SERVICES=(
-  postgres
-  redis
-  backend
-  celery_worker
-  celery_beat
-  mobile_ws
-  webhook_mock
-  postgres_backup
-)
+DATA_SERVICES=(postgres redis redis_cache)
+APP_SERVICES=(backend celery_worker celery_beat mobile_ws webhook_mock)
 if [ "${ENABLE_OBSERVABILITY}" = "true" ] || [ "${ENABLE_OBSERVABILITY}" = "1" ]; then
-  UPSTREAM_SERVICES+=(prometheus grafana)
+  APP_SERVICES+=(prometheus grafana)
 fi
 
-docker compose "${COMPOSE_ARGS[@]}" up -d --remove-orphans --wait "${UPSTREAM_SERVICES[@]}"
+check_readiness() {
+  local health_url="https://127.0.0.1/api/v1/health/ready/"
+  local curl_flags=(-fsSk -H "X-Forwarded-Proto: https")
+  if [ -n "${DOMAIN_NAME}" ]; then
+    health_url="https://${DOMAIN_NAME}/api/v1/health/ready/"
+    curl_flags=(-fsS)
+  fi
+  for attempt in $(seq 1 15); do
+    if curl "${curl_flags[@]}" "${health_url}" >/dev/null 2>&1; then
+      return 0
+    fi
+    echo "    Waiting for ${health_url} (${attempt}/15)..."
+    sleep 2
+  done
+  return 1
+}
 
-echo "==> [3/4] Starting TLS-terminating Nginx reverse proxy..."
+rollback_release() {
+  if [ -n "${PREVIOUS_GOOD_TAG}" ] && [ "${PREVIOUS_GOOD_TAG}" != "${IMAGE_TAG}" ]; then
+    echo "WARN: Readiness check failed for IMAGE_TAG=${IMAGE_TAG}; rolling back to ${PREVIOUS_GOOD_TAG}..." >&2
+    export IMAGE_TAG="${PREVIOUS_GOOD_TAG}"
+    docker compose "${COMPOSE_ARGS[@]}" pull "${APP_SERVICES[@]}" nginx || true
+    docker compose "${COMPOSE_ARGS[@]}" up -d --remove-orphans --wait "${APP_SERVICES[@]}" || true
+    docker compose "${COMPOSE_ARGS[@]}" up -d --remove-orphans nginx || true
+    echo "WARN: Rollback to IMAGE_TAG=${PREVIOUS_GOOD_TAG} completed. Investigate logs before retrying." >&2
+  else
+    echo "ERROR: No distinct previous good tag recorded for automatic rollback." >&2
+  fi
+}
+
+echo "==> [1/5] Pulling GHCR images (IMAGE_TAG=${IMAGE_TAG}, observability=${ENABLE_OBSERVABILITY})..."
+docker compose "${COMPOSE_ARGS[@]}" pull "${DATA_SERVICES[@]}" "${APP_SERVICES[@]}" nginx
+
+echo "==> [2/5] Starting PostgreSQL, Redis broker, and Redis LRU cache..."
+docker compose "${COMPOSE_ARGS[@]}" up -d --wait "${DATA_SERVICES[@]}"
+
+echo "==> [3/5] Running single-shot zero-downtime Django migrations..."
+docker compose "${COMPOSE_ARGS[@]}" run --rm --no-deps backend python manage.py migrate --noinput
+
+echo "==> [4/5] Starting backend, Celery, hardened mock services, and TLS Nginx..."
+docker compose "${COMPOSE_ARGS[@]}" up -d --remove-orphans --wait "${APP_SERVICES[@]}"
 docker compose "${COMPOSE_ARGS[@]}" up -d --remove-orphans nginx
 
-echo "==> [4/4] Verifying live readiness health check..."
-HEALTH_URL="http://127.0.0.1/api/v1/health/ready/"
-CURL_FLAGS=(-fsS)
-if [ -n "${DOMAIN_NAME}" ]; then
-  HEALTH_URL="https://${DOMAIN_NAME}/api/v1/health/ready/"
-else
-  CURL_FLAGS=(-fsSk -H "X-Forwarded-Proto: https")
-  HEALTH_URL="https://127.0.0.1/api/v1/health/ready/"
-fi
-
-READY="false"
-for attempt in $(seq 1 15); do
-  if curl "${CURL_FLAGS[@]}" "${HEALTH_URL}" >/dev/null 2>&1; then
-    READY="true"
-    break
-  fi
-  echo "    Waiting for ${HEALTH_URL} (${attempt}/15)..."
-  sleep 2
-done
-
-if [ "${READY}" != "true" ]; then
-  echo "ERROR: Readiness check failed for ${HEALTH_URL}" >&2
+echo "==> [5/5] Verifying live readiness health check..."
+if ! check_readiness; then
   docker compose "${COMPOSE_ARGS[@]}" ps
+  rollback_release
   exit 1
 fi
+
+printf '%s\n' "${IMAGE_TAG}" > "${LAST_GOOD_FILE}"
 
 echo "==> Pruning unused dangling Docker images..."
 docker image prune -f >/dev/null || true
 
 echo ""
-echo "Deployment successful! (${HEALTH_URL} returned HTTP 200)"
+echo "Deployment successful! (IMAGE_TAG=${IMAGE_TAG} recorded in .last_good_image_tag)"
 docker compose "${COMPOSE_ARGS[@]}" ps

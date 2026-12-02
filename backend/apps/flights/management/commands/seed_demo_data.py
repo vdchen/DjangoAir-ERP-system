@@ -213,7 +213,7 @@ class Command(BaseCommand):
                 passenger=p_alice,
                 seat_type=seat_types["ECO"],
                 ticket_code="DA-ALICE101",
-                seat_number="E1A",
+                seat_number="10A",
                 base_fare=Decimal("420.00"),
                 status=TicketStatus.PAID,
             )
@@ -241,7 +241,7 @@ class Command(BaseCommand):
                 passenger=p_alice,
                 seat_type=seat_types["ECO"],
                 ticket_code="DA-ALICE099",
-                seat_number="E2B",
+                seat_number="6A",
                 base_fare=Decimal("180.00"),
                 status=TicketStatus.BOARDED,
                 checked_in_at=now - timedelta(days=14, hours=2),
@@ -296,13 +296,13 @@ class Command(BaseCommand):
             ("FA-004", "Kenji", "Takahashi", CrewRole.FLIGHT_ATTENDANT, "CC-10412", []),
         ]
         seeded_crew = {}
-        for emp_code, fn, ln, role, lic, models_list in crew_spec:
+        for emp_code, fn, ln, crew_role, lic, models_list in crew_spec:
             cm, _ = CrewMember.objects.get_or_create(
                 employee_code=emp_code,
                 defaults={
                     "first_name": fn,
                     "last_name": ln,
-                    "role": role,
+                    "role": crew_role,
                     "license_number": lic,
                     "qualified_models": models_list,
                     "is_active": True,

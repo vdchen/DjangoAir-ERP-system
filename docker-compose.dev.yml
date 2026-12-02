@@ -34,7 +34,7 @@ services:
       - ./backend:/app
 
   celery_beat:
-    env_file:
+    env_file: !override
       - ${ENV_FILE:-.env.dev.example}
     environment:
       APP_ENV: dev

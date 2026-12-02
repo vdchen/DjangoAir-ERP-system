@@ -14,21 +14,26 @@ _SENTRY_CONFIGURED = False
 
 
 def scrub_sentry_event(event: Any, _hint: dict[str, Any] | None = None) -> Any:
-    """Apply GDPR PII redaction to Sentry exception & message payloads before transmission."""
-    from apps.integrations.logging_utils import redact_pii
+    """Apply deep recursive GDPR PII and secret redaction to Sentry payloads before transmission."""
+    from apps.integrations.pii import redact_pii, scrub_sensitive_structure
+
+    if not isinstance(event, dict):
+        return event
 
     if isinstance(event.get("message"), str):
         event["message"] = redact_pii(event["message"])
 
-    logentry = event.get("logentry")
-    if isinstance(logentry, dict) and isinstance(logentry.get("formatted"), str):
-        logentry["formatted"] = redact_pii(logentry["formatted"])
-
-    exc_block = event.get("exception")
-    if isinstance(exc_block, dict):
-        for val in exc_block.get("values") or []:
-            if isinstance(val, dict) and isinstance(val.get("value"), str):
-                val["value"] = redact_pii(val["value"])
+    for section in (
+        "logentry",
+        "exception",
+        "request",
+        "breadcrumbs",
+        "extra",
+        "contexts",
+        "tags",
+    ):
+        if section in event and event[section] is not None:
+            event[section] = scrub_sensitive_structure(event[section])
 
     event.pop("user", None)
     return event
@@ -57,10 +62,11 @@ def configure_sentry(*, service_name: str = "djangoair-backend", force: bool = F
     sentry_sdk.init(
         dsn=dsn,
         environment=app_env,
-        release=os.environ.get("APP_RELEASE", f"{service_name}@1.2.0"),
+        release=os.environ.get("APP_RELEASE", f"{service_name}@1.3.0"),
         integrations=[DjangoIntegration(), CeleryIntegration()],
         traces_sample_rate=max(0.0, min(traces_rate, 1.0)),
         send_default_pii=False,
+        include_local_variables=False,
         before_send=scrub_sentry_event,
     )
     logger.info("Sentry error tracking configured for %s (env=%s)", service_name, app_env)
@@ -75,17 +81,17 @@ def configure_telemetry(
     instrument_celery: bool = False,
     force: bool = False,
 ) -> bool:
-    """Configure OpenTelemetry OTLP HTTP tracing when enabled via environment variables.
+    """Configure OpenTelemetry OTLP HTTP tracing strictly when OTEL_TRACES_ENABLED=1.
 
-    Safe to call in all environments: if neither OTEL_TRACES_ENABLED=1 nor
-    OTEL_EXPORTER_OTLP_ENDPOINT is set (and force=False), this is a clean no-op.
+    Respects explicit opt-out (OTEL_TRACES_ENABLED=0) even if OTEL_EXPORTER_OTLP_ENDPOINT
+    remains populated in environment templates.
     """
     global _CONFIGURED
     if _CONFIGURED and not force:
         return True
 
     endpoint = os.environ.get("OTEL_EXPORTER_OTLP_ENDPOINT", "").strip()
-    enabled = os.environ.get("OTEL_TRACES_ENABLED", "0") == "1" or bool(endpoint)
+    enabled = os.environ.get("OTEL_TRACES_ENABLED", "0").strip().lower() in ("1", "true", "yes")
     if not enabled and not force:
         return False
 
@@ -102,7 +108,9 @@ def configure_telemetry(
     if endpoint:
         from opentelemetry.exporter.otlp.proto.http.trace_exporter import OTLPSpanExporter
 
-        traces_endpoint = endpoint if endpoint.endswith("/v1/traces") else f"{endpoint.rstrip('/')}/v1/traces"
+        traces_endpoint = (
+            endpoint if endpoint.endswith("/v1/traces") else f"{endpoint.rstrip('/')}/v1/traces"
+        )
         provider.add_span_processor(BatchSpanProcessor(OTLPSpanExporter(endpoint=traces_endpoint)))
         logger.info("OpenTelemetry OTLP exporter configured for %s -> %s", svc, traces_endpoint)
     else:

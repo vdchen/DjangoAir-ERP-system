@@ -60,7 +60,7 @@ class LoyaltyAccount(models.Model):
 
     id = models.UUIDField(primary_key=True, default=uuid.uuid4, editable=False)
     customer_profile = models.OneToOneField(
-        CustomerProfile, on_delete=models.CASCADE, related_name="loyalty_account"
+        CustomerProfile, on_delete=models.PROTECT, related_name="loyalty_account"
     )
     tier = models.CharField(
         max_length=16, choices=LoyaltyTier.choices, default=LoyaltyTier.BRONZE, db_index=True
@@ -83,6 +83,8 @@ class MilesTransactionType(models.TextChoices):
     ACCRUAL = "ACCRUAL", "Flight Accrual"
     REDEMPTION = "REDEMPTION", "Booking Redemption"
     BONUS = "BONUS", "Tier / Promotional Bonus"
+    REFUND = "REFUND", "Booking Expiry / Cancellation Refund"
+    REVERSAL = "REVERSAL", "Flight Cancellation Accrual Reversal"
 
 
 class MilesTransaction(models.Model):
@@ -90,7 +92,7 @@ class MilesTransaction(models.Model):
 
     id = models.UUIDField(primary_key=True, default=uuid.uuid4, editable=False)
     account = models.ForeignKey(
-        LoyaltyAccount, on_delete=models.CASCADE, related_name="transactions"
+        LoyaltyAccount, on_delete=models.PROTECT, related_name="transactions"
     )
     tx_type = models.CharField(max_length=20, choices=MilesTransactionType.choices, db_index=True)
     miles = models.IntegerField()
@@ -106,6 +108,16 @@ class MilesTransaction(models.Model):
 
     class Meta:
         ordering = ["-created_at"]
+        constraints = [
+            models.UniqueConstraint(
+                fields=["booking", "tx_type"],
+                condition=models.Q(
+                    booking__isnull=False,
+                    tx_type__in=[MilesTransactionType.ACCRUAL, MilesTransactionType.REFUND],
+                ),
+                name="uq_miles_tx_booking_accrual_refund",
+            ),
+        ]
 
     def __str__(self) -> str:
         sign = "+" if self.miles >= 0 else ""

@@ -1,32 +1,23 @@
 import contextvars
 import json
 import logging
-import re
 from datetime import UTC, datetime
 
 from django.conf import settings
 
 from config.telemetry import get_current_trace_context
 
+from .pii import SENSITIVE_FIELD_NAMES, redact_pii, scrub_sensitive_structure
+
+__all__ = [
+    "JsonLogFormatter",
+    "SENSITIVE_FIELD_NAMES",
+    "redact_pii",
+    "request_id_var",
+    "scrub_sensitive_structure",
+]
+
 request_id_var: contextvars.ContextVar[str] = contextvars.ContextVar("request_id", default="-")
-
-_EMAIL_RE = re.compile(r"\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}\b")
-_JWT_RE = re.compile(r"\beyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\b")
-_CARD_RE = re.compile(r"(?<!\d)(?:\d[ -]?){13,19}(?!\d)")
-_PASSPORT_RE = re.compile(
-    r"(?i)\b(passport(?:_number)?|document(?:_number)?)\s*[:=]\s*['\"]?([A-Z0-9-]{4,20})['\"]?"
-)
-
-
-def redact_pii(text: str) -> str:
-    """Scrub emails, JWT bearer tokens, payment card PANs, and passport numbers from log strings."""
-    if not text:
-        return text
-    redacted = _JWT_RE.sub("[REDACTED_JWT]", text)
-    redacted = _EMAIL_RE.sub("[REDACTED_EMAIL]", redacted)
-    redacted = _CARD_RE.sub("[REDACTED_CARD]", redacted)
-    redacted = _PASSPORT_RE.sub(r"\1=[REDACTED_DOC]", redacted)
-    return redacted
 
 
 class JsonLogFormatter(logging.Formatter):

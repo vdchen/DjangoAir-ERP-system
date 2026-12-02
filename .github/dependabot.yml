@@ -80,14 +80,15 @@ updates:
           - "minor"
           - "patch"
 
-  - package-ecosystem: "docker"
-    directory: "/backend"
+  - package-ecosystem: "npm"
+    directory: "/e2e"
     target-branch: "dev"
     schedule:
       interval: "weekly"
+    open-pull-requests-limit: 3
     labels:
       - "dependencies"
-      - "docker"
+      - "e2e"
     commit-message:
       prefix: "chore(deps)"
     groups:
@@ -99,6 +100,49 @@ updates:
           - "patch"
 
   - package-ecosystem: "docker"
+    directory: "/backend"
+    target-branch: "dev"
+    schedule:
+      interval: "weekly"
+    labels:
+      - "dependencies"
+      - "docker"
+    commit-message:
+      prefix: "chore(deps)"
+    # Pin Python 3.12 runtime until full Django/Celery/gevent matrix certifies 3.13+
+    ignore:
+      - dependency-name: "python"
+        versions: [">=3.13.0"]
+
+  - package-ecosystem: "docker"
+    directory: "/services/mobile_ws"
+    target-branch: "dev"
+    schedule:
+      interval: "weekly"
+    labels:
+      - "dependencies"
+      - "docker"
+    commit-message:
+      prefix: "chore(deps)"
+    ignore:
+      - dependency-name: "python"
+        versions: [">=3.13.0"]
+
+  - package-ecosystem: "docker"
+    directory: "/services/webhook_mock"
+    target-branch: "dev"
+    schedule:
+      interval: "weekly"
+    labels:
+      - "dependencies"
+      - "docker"
+    commit-message:
+      prefix: "chore(deps)"
+    ignore:
+      - dependency-name: "python"
+        versions: [">=3.13.0"]
+
+  - package-ecosystem: "docker"
     directory: "/nginx"
     target-branch: "dev"
     schedule:
@@ -108,13 +152,10 @@ updates:
       - "docker"
     commit-message:
       prefix: "chore(deps)"
-    groups:
-      minor-and-patch:
-        patterns:
-          - "*"
-        update-types:
-          - "minor"
-          - "patch"
+    # Keep Node on active LTS (22.x) and ignore non-LTS odd/preview majors
+    ignore:
+      - dependency-name: "node"
+        versions: [">=23.0.0"]
 
   - package-ecosystem: "github-actions"
     directory: "/"

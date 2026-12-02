@@ -19,7 +19,7 @@ seed:
 	docker compose exec backend python manage.py seed_demo_data
 
 lint:
-	docker compose run --rm --no-deps backend ruff check .
+	docker compose run --rm --no-deps backend ruff check apps config scripts tests
 
 typecheck:
 	docker compose run --rm --no-deps backend mypy apps config
@@ -32,10 +32,10 @@ test-env:
 	docker compose -f docker-compose.yml -f docker-compose.test.yml down -v
 
 test-backend:
-	docker compose run --rm -e DJANGO_SETTINGS_MODULE=config.settings.test -e COVERAGE_FILE=/tmp/.coverage backend pytest -v --cov=apps --cov-report=term-missing --cov-fail-under=90
+	docker compose run --rm -e DJANGO_SETTINGS_MODULE=config.settings.test -e USE_REDIS_FOR_TESTS=1 -e COVERAGE_FILE=/tmp/.coverage backend pytest -v --cov=apps --cov=config --cov=scripts --cov-report=term-missing --cov-fail-under=90
 
 test-flask:
-	docker compose run --rm --no-deps -e COVERAGE_FILE=/tmp/.coverage mobile_ws pytest -v --cov=app --cov-report=term-missing --cov-fail-under=70
+	docker compose run --rm --no-deps -e COVERAGE_FILE=/tmp/.coverage mobile_ws pytest -v --cov=app --cov-report=term-missing --cov-fail-under=85
 	docker compose run --rm --no-deps -e COVERAGE_FILE=/tmp/.coverage webhook_mock pytest -v --cov=app --cov-report=term-missing --cov-fail-under=90
 
 test-frontend:
@@ -66,10 +66,10 @@ check-migrations:
 	python3 backend/scripts/check_migrations_safe.py
 
 evals:
-	docker compose run --rm -e DJANGO_SETTINGS_MODULE=config.settings.test backend python manage.py run_copilot_evals
+	docker compose run --rm -e DJANGO_SETTINGS_MODULE=config.settings.test backend python manage.py run_copilot_evals --min-recall 0.90 --min-mrr 0.80 --min-pass-rate 0.95
 
 up-observability:
 	docker compose -f docker-compose.yml -f docker-compose.dev.yml --profile observability up -d
 
 backup-db:
-	./scripts/backup_postgres.sh
+	./scripts/run_daily_backup.sh

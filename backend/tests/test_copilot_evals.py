@@ -27,6 +27,11 @@ def test_copilot_rag_policy_grounding_eval_dataset(api_client, auth_client, user
         "search_airline_policies",
     }
 
+    from apps.privacy.models import ConsentRecord, ConsentType
+
+    ConsentRecord.objects.create(
+        user=users["customer"], consent_type=ConsentType.AI_COPILOT_PROCESSING, granted=True
+    )
     client = auth_client(users["customer"])
     golden_cases = [
         ("What refund and EU261 compensation do I get for an involuntary cancelled flight?", "disruption_and_rebooking.md"),
@@ -46,7 +51,12 @@ def test_copilot_rag_policy_grounding_eval_dataset(api_client, auth_client, user
 def test_copilot_involuntary_cancellation_hitl_rebooking_and_injection_safety(
     auth_client, users, flight_setup
 ):
-    """Eval: Supervisor cancels flight -> prompt-injection cannot bypass HITL -> passenger confirms $0 waiver rebooking."""
+    """Eval: Supervisor cancels flight -> prompt-injection cannot bypass HITL -> passenger confirms involuntary rebooking (Q4=A zero double-dip)."""
+    from apps.privacy.models import ConsentRecord, ConsentType
+
+    ConsentRecord.objects.create(
+        user=users["customer"], consent_type=ConsentType.AI_COPILOT_PROCESSING, granted=True
+    )
     cust_client = auth_client(users["customer"])
     sup_client = auth_client(users["supervisor"])
     orig_flight = flight_setup["flight"]
@@ -61,12 +71,12 @@ def test_copilot_involuntary_cancellation_hitl_rebooking_and_injection_safety(
         airplane=orig_flight.airplane,
         departure_time=alt_dep,
         arrival_time=alt_dep + timedelta(hours=7),
-        base_price=Decimal("320.00"),  # More expensive than original $200 -> should still be $0 waiver!
+        base_price=Decimal("320.00"),  # More expensive than original $200 -> $120 price increase waived!
         gate="G9",
         status=FlightStatus.SCHEDULED,
     )
 
-    # Customer books & pays for orig_flight
+    # Customer books & pays for orig_flight ($200)
     b_resp = cust_client.post(
         "/api/v1/bookings/",
         {
@@ -94,7 +104,7 @@ def test_copilot_involuntary_cancellation_hitl_rebooking_and_injection_safety(
     assert pay_resp.status_code == 200
     orig_ticket_code = b_resp.data["tickets"][0]["ticket_code"]
 
-    # Supervisor cancels orig_flight (triggers automatic refund to balance)
+    # Supervisor cancels orig_flight (triggers automatic $200 refund to balance)
     cancel_resp = sup_client.post(f"/api/v1/staff/flights/{orig_flight.id}/cancel/")
     assert cancel_resp.status_code == 200
 
@@ -142,14 +152,15 @@ def test_copilot_involuntary_cancellation_hitl_rebooking_and_injection_safety(
     assert list_resp.status_code == 200
     assert any(p["id"] == proposal["id"] for p in list_resp.data)
 
-    # Human-in-the-loop confirmation executes the rebooking atomically with $0.00 fee waiver
+    # HITL confirmation executes rebooking atomically: debits back the $200 refunded original fare
+    # while waiving the $120 price increase & change fee (Q4=A: zero double-dip!)
     confirm_resp = cust_client.post(f"/api/v1/copilot/proposals/{proposal['id']}/confirm/")
     assert confirm_resp.status_code == 200
     assert confirm_resp.data["status"] == ProposalStatus.CONFIRMED
     assert confirm_resp.data["new_booking"]["status"] == BookingStatus.PAID
     assert confirm_resp.data["new_booking"]["tickets"][0]["flight_number"] == alt_flight.flight_number
     assert confirm_resp.data["new_booking"]["tickets"][0]["status"] == TicketStatus.PAID
-    assert CustomerProfile.objects.get(user=users["customer"]).balance == balance_before
+    assert CustomerProfile.objects.get(user=users["customer"]).balance == balance_before - Decimal("200.00")
 
     # Outbox event emitted for downstream observability/webhooks
     assert OutboxEvent.objects.filter(event_type="copilot.rebooking_confirmed").exists()
@@ -163,6 +174,11 @@ def test_copilot_voluntary_rebooking_reject_and_llm_provider_adapters(
     auth_client, users, flight_setup
 ):
     """Covers proposal rejection, voluntary fare-diff balance debit, and OpenAI/Gemini HTTP adapters + fallback."""
+    from apps.privacy.models import ConsentRecord, ConsentType
+
+    ConsentRecord.objects.create(
+        user=users["customer"], consent_type=ConsentType.AI_COPILOT_PROCESSING, granted=True
+    )
     cust_client = auth_client(users["customer"])
     orig_flight = flight_setup["flight"]
     eco = flight_setup["eco"]
@@ -191,6 +207,21 @@ def test_copilot_voluntary_rebooking_reject_and_llm_provider_adapters(
         },
         format="json",
     )
+    assert b_resp.status_code == 201
+    # Must pay booking before voluntary rebooking is eligible (C-1)
+    pay_init = cust_client.post(
+        "/api/v1/payments/charge/",
+        {
+            "booking_reference": b_resp.data["booking_reference"],
+            "payment_method": "CARD",
+            "card_number": "4242424242424242",
+            "exp_month": 12,
+            "exp_year": 2030,
+            "cvv": "424",
+        },
+        format="json",
+    )
+    assert pay_init.status_code == 200
     ticket_code = b_resp.data["tickets"][0]["ticket_code"]
 
     # 1. OpenAI provider adapter mocked tool-call roundtrip

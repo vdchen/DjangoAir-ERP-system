@@ -1,22 +1,20 @@
 from datetime import timedelta
+from http import HTTPStatus
 
 from django.db import transaction
-from django.shortcuts import get_object_or_404
-from rest_framework import status
 
 from apps.flights.models import Flight, FlightStatus
 from apps.integrations.events import publish_domain_event
+from apps.integrations.exceptions import DomainError, get_or_not_found
 
 from .models import PILOT_ROLES, CrewMember, CrewRole, FlightCrewAssignment
 
 MINIMUM_CREW_REST_HOURS = 10
 
 
-class CrewSchedulingError(Exception):
-    def __init__(self, detail: str, *, status_code: int = status.HTTP_400_BAD_REQUEST):
-        super().__init__(detail)
-        self.detail = detail
-        self.status_code = status_code
+class CrewSchedulingError(DomainError):
+    def __init__(self, detail: str, *, status_code: int = int(HTTPStatus.BAD_REQUEST)):
+        super().__init__(detail, status_code=status_code)
 
 
 def get_flight_crew_readiness(flight: Flight) -> dict:
@@ -41,22 +39,27 @@ def assign_crew_to_flight(
     assigned_role: str | None = None,
 ) -> FlightCrewAssignment:
     """Assign a CrewMember to a Flight after validating status, aircraft type rating, and rest hours."""
-    flight = get_object_or_404(
-        Flight.objects.select_for_update().select_related("airplane", "origin", "destination"),
+    flight = get_or_not_found(
+        Flight.objects.select_for_update(of=("self",)).select_related("airplane", "origin", "destination"),
+        detail="Flight not found.",
         pk=flight_id,
     )
-    crew_member = get_object_or_404(CrewMember.objects.select_for_update(), pk=crew_member_id)
+    crew_member = get_or_not_found(
+        CrewMember.objects.select_for_update(of=("self",)),
+        detail="Crew member not found.",
+        pk=crew_member_id,
+    )
 
     if flight.status in (FlightStatus.CANCELLED, FlightStatus.DEPARTED):
         raise CrewSchedulingError(
             f"Cannot assign crew to a {flight.status.lower()} flight.",
-            status_code=status.HTTP_400_BAD_REQUEST,
+            status_code=int(HTTPStatus.BAD_REQUEST),
         )
 
     if not crew_member.is_active:
         raise CrewSchedulingError(
             f"Crew member {crew_member.employee_code} is inactive.",
-            status_code=status.HTTP_400_BAD_REQUEST,
+            status_code=int(HTTPStatus.BAD_REQUEST),
         )
 
     effective_role = assigned_role or crew_member.role
@@ -64,7 +67,7 @@ def assign_crew_to_flight(
     if FlightCrewAssignment.objects.filter(flight=flight, crew_member=crew_member).exists():
         raise CrewSchedulingError(
             f"{crew_member.full_name} is already assigned to flight {flight.flight_number}.",
-            status_code=status.HTTP_409_CONFLICT,
+            status_code=int(HTTPStatus.CONFLICT),
         )
 
     # Aircraft type-rating check for pilots when qualified_models are declared
@@ -73,7 +76,7 @@ def assign_crew_to_flight(
         if flight.airplane.model_name.strip().lower() not in rated_models:
             raise CrewSchedulingError(
                 f"{crew_member.full_name} is not type-rated for {flight.airplane.model_name}.",
-                status_code=status.HTTP_400_BAD_REQUEST,
+                status_code=int(HTTPStatus.BAD_REQUEST),
             )
 
     # Duty-time overlap & minimum 10-hour rest validation across active flights
@@ -95,7 +98,7 @@ def assign_crew_to_flight(
             raise CrewSchedulingError(
                 f"Duty conflict: {crew_member.full_name} violates overlap or "
                 f"{MINIMUM_CREW_REST_HOURS}h minimum rest with flight {other.flight_number}.",
-                status_code=status.HTTP_409_CONFLICT,
+                status_code=int(HTTPStatus.CONFLICT),
             )
 
     assignment = FlightCrewAssignment.objects.create(

@@ -1,15 +1,17 @@
+import logging
 from decimal import Decimal
+from functools import partial
 
 from django.core.cache import cache
-from django.db import transaction
+from django.db import IntegrityError, transaction
 from django.utils import timezone
-from rest_framework.exceptions import ValidationError
 
 from apps.accounts.models import CustomerProfile, User, UserRole
 from apps.fleet.models import AirplaneSeatConfig
 from apps.flights.models import Flight, FlightStatus, Option
 from apps.flights.seat_map import SeatHoldConflictError, verify_and_pick_seats
 from apps.integrations.events import publish_domain_event
+from apps.integrations.exceptions import DomainValidationError as ValidationError
 
 from .models import (
     AddedStage,
@@ -20,7 +22,54 @@ from .models import (
     Ticket,
     TicketOption,
     TicketStatus,
+    generate_booking_reference,
+    generate_ticket_code,
 )
+
+logger = logging.getLogger(__name__)
+
+
+def _safe_delete_cache_keys(keys: list[str]) -> None:
+    """Release Redis seat-hold keys after DB commit without failing the HTTP response on cache blip."""
+    try:
+        cache.delete_many(keys)
+    except Exception:
+        logger.warning("Failed releasing %d seat hold cache key(s) post-commit", len(keys), exc_info=True)
+
+
+def _create_booking_with_retry(**kwargs) -> Booking:
+    """Create a Booking row retrying random booking_reference collisions cleanly via savepoint."""
+    for _attempt in range(5):
+        try:
+            with transaction.atomic():
+                return Booking.objects.create(
+                    booking_reference=generate_booking_reference(),
+                    **kwargs,
+                )
+        except IntegrityError:
+            continue
+    raise ValidationError({"booking": "Unable to allocate a unique booking reference. Please retry."})
+
+
+def _create_ticket_with_retry(**kwargs) -> Ticket:
+    """Create a Ticket row retrying random ticket_code collisions while surfacing seat conflicts."""
+    for _attempt in range(5):
+        try:
+            with transaction.atomic():
+                return Ticket.objects.create(
+                    ticket_code=generate_ticket_code(),
+                    **kwargs,
+                )
+        except IntegrityError as exc:
+            # Only retry on ticket_code collision; re-raise seat uniqueness conflicts immediately
+            if "ticket_code" not in str(exc).lower() and Ticket.objects.filter(
+                flight=kwargs["flight"], seat_number=kwargs["seat_number"]
+            ).exclude(status=TicketStatus.CANCELLED).exists():
+                raise ValidationError(
+                    {"seat_number": f"Seat {kwargs['seat_number']} is already taken."}
+                ) from exc
+            continue
+    raise ValidationError({"ticket": "Unable to allocate a unique ticket code. Please retry."})
 
 
 def _validate_leg_and_pick_seats(
@@ -94,12 +143,14 @@ def create_booking(
     if return_flight_id and str(return_flight_id) == str(flight_id):
         raise ValidationError({"return_flight_id": "Return flight must differ from outbound flight."})
 
-    # Acquire row-level locks on Flight(s) in deterministic UUID order to prevent deadlocks
+    # Acquire row-level locks strictly on Flight rows (of=("self",)) in deterministic UUID order
+    # so Airport / Airplane joined rows are never locked or deadlocked across opposite routes.
     lock_ids = sorted({str(flight_id), *([str(return_flight_id)] if return_flight_id else [])})
     locked_flights = {
         str(f.id): f
-        for f in Flight.objects.select_for_update()
+        for f in Flight.objects.select_for_update(of=("self",))
         .select_related("airplane", "origin", "destination")
+        .prefetch_related("airplane__seat_configs__seat_type")
         .filter(pk__in=lock_ids)
         .order_by("id")
     }
@@ -144,33 +195,51 @@ def create_booking(
 
     discount = None
     if discount_code:
+        normalized_code = discount_code.strip().upper()
         try:
-            discount = Discount.objects.get(code__iexact=discount_code.strip())
+            discount = Discount.objects.get(code=normalized_code)
         except Discount.DoesNotExist as exc:
             raise ValidationError({"discount_code": "Invalid discount code."}) from exc
         if not discount.is_valid_now():
             raise ValidationError({"discount_code": "Discount code has expired or is inactive."})
 
-    # Provision or reuse customer account
+    # C-4: Safe account binding — never let staff or anonymous callers spoof/debit another customer's account
     email_normalized = contact_email.strip().lower()
-    if authenticated_user and authenticated_user.is_authenticated and authenticated_user.role == UserRole.CUSTOMER:
+    is_authenticated_customer = bool(
+        authenticated_user
+        and authenticated_user.is_authenticated
+        and authenticated_user.role == UserRole.CUSTOMER
+    )
+    if is_authenticated_customer:
+        assert authenticated_user is not None
         user = authenticated_user
+        tier_subject: User | None = authenticated_user
     else:
-        user, created = User.objects.get_or_create(
-            email=email_normalized,
-            defaults={
-                "first_name": passengers_data[0].get("first_name", ""),
-                "last_name": passengers_data[0].get("last_name", ""),
-                "role": UserRole.CUSTOMER,
-            },
-        )
-        if created:
-            user.set_unusable_password()
-            user.save(update_fields=["password"])
+        existing_user = User.objects.filter(email=email_normalized).first()
+        if existing_user is not None:
+            if (
+                existing_user.role != UserRole.CUSTOMER
+                or existing_user.is_staff
+                or existing_user.is_superuser
+            ):
+                raise ValidationError(
+                    {"contact_email": "Cannot create a guest booking using a staff account email."}
+                )
+            user = existing_user
+        else:
+            user = User.objects.create_user(
+                email=email_normalized,
+                password=None,
+                first_name=passengers_data[0].get("first_name", ""),
+                last_name=passengers_data[0].get("last_name", ""),
+                role=UserRole.CUSTOMER,
+            )
         CustomerProfile.objects.get_or_create(user=user)
+        # Never evaluate loyalty tier promos against an unauthenticated contact_email lookup
+        tier_subject = None
 
     if discount and discount.min_loyalty_tier and not user_meets_loyalty_tier(
-        user, discount.min_loyalty_tier
+        tier_subject, discount.min_loyalty_tier
     ):
         raise ValidationError(
             {
@@ -188,7 +257,7 @@ def create_booking(
         Decimal("0.01")
     )
 
-    booking = Booking.objects.create(
+    booking = _create_booking_with_retry(
         user=user,
         contact_email=email_normalized,
         discount=discount,
@@ -204,7 +273,7 @@ def create_booking(
             date_of_birth=pdata.get("date_of_birth"),
         )
         passengers.append(passenger)
-        ticket = Ticket.objects.create(
+        ticket = _create_ticket_with_retry(
             booking=booking,
             flight=flight,
             passenger=passenger,
@@ -228,7 +297,7 @@ def create_booking(
             return_flight.base_price * return_seat_config.seat_type.price_multiplier
         ).quantize(Decimal("0.01"))
         for idx, passenger in enumerate(passengers):
-            ret_ticket = Ticket.objects.create(
+            ret_ticket = _create_ticket_with_retry(
                 booking=booking,
                 flight=return_flight,
                 passenger=passenger,
@@ -248,17 +317,18 @@ def create_booking(
                 )
 
     if release_keys:
-        transaction.on_commit(lambda keys=list(release_keys): cache.delete_many(keys))
+        transaction.on_commit(partial(_safe_delete_cache_keys, list(release_keys)))
 
     booking.recalculate_totals()
 
     if redeem_miles > 0:
-        if not authenticated_user or not authenticated_user.is_authenticated:
+        # C-4: Strictly require authenticated CUSTOMER redeeming their own loyalty account
+        if not is_authenticated_customer or authenticated_user is None or authenticated_user.id != user.id:
             raise ValidationError(
-                {"redeem_miles": "Sign in to your Personal Cabinet to redeem loyalty miles."}
+                {"redeem_miles": "Sign in to your customer Personal Cabinet to redeem your own loyalty miles."}
             )
         miles_discount = redeem_miles_for_booking(
-            user=user,
+            user=authenticated_user,
             booking=booking,
             miles_to_redeem=redeem_miles,
             subtotal_after_promo=booking.total_amount,
@@ -273,11 +343,12 @@ def create_booking(
 
 @transaction.atomic
 def online_check_in(*, ticket_code: str, user: User) -> Ticket:
+    normalized_code = ticket_code.strip().upper()
     try:
         ticket = (
-            Ticket.objects.select_for_update()
+            Ticket.objects.select_for_update(of=("self",))
             .select_related("booking", "flight", "passenger", "seat_type")
-            .get(ticket_code__iexact=ticket_code.strip())
+            .get(ticket_code=normalized_code)
         )
     except Ticket.DoesNotExist as exc:
         raise ValidationError({"ticket_code": "Ticket not found."}) from exc
@@ -317,11 +388,22 @@ def staff_check_in(
     option_ids: list | None = None,
     luggage_fee: Decimal = Decimal("0.00"),
 ) -> Ticket:
+    normalized_code = ticket_code.strip().upper()
+    booking_id = (
+        Ticket.objects.filter(ticket_code=normalized_code)
+        .values_list("booking_id", flat=True)
+        .first()
+    )
+    if not booking_id:
+        raise ValidationError({"ticket_code": "Ticket not found."})
+
+    # Canonical lock hierarchy: Booking -> Ticket (both with of=("self",))
+    locked_booking = Booking.objects.select_for_update(of=("self",)).get(pk=booking_id)
     try:
         ticket = (
-            Ticket.objects.select_for_update()
+            Ticket.objects.select_for_update(of=("self",))
             .select_related("booking", "flight", "passenger", "seat_type")
-            .get(ticket_code__iexact=ticket_code.strip())
+            .get(ticket_code=normalized_code)
         )
     except Ticket.DoesNotExist as exc:
         raise ValidationError({"ticket_code": "Ticket not found."}) from exc
@@ -359,7 +441,8 @@ def staff_check_in(
     ticket.save(
         update_fields=["options_total", "luggage_fee", "status", "checked_in_at", "checked_in_by"]
     )
-    ticket.booking.recalculate_totals()
+    # Preserve applied promo code even if the promo has expired since booking time
+    locked_booking.recalculate_totals(freeze_discount=True)
 
     publish_domain_event(
         "passenger.checked_in",
@@ -380,11 +463,12 @@ def staff_check_in(
 def staff_board_passenger(*, ticket_code: str, staff_user: User) -> Ticket:
     from apps.fleet.models import AirplaneOperationalStatus
 
+    normalized_code = ticket_code.strip().upper()
     try:
         ticket = (
-            Ticket.objects.select_for_update()
+            Ticket.objects.select_for_update(of=("self",))
             .select_related("booking", "flight__airplane", "passenger", "seat_type")
-            .get(ticket_code__iexact=ticket_code.strip())
+            .get(ticket_code=normalized_code)
         )
     except Ticket.DoesNotExist as exc:
         raise ValidationError({"ticket_code": "Ticket not found."}) from exc

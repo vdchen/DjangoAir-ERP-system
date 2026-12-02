@@ -1,4 +1,4 @@
-name: CD — Build, Publish (GHCR) & Promote
+name: CD — Verify (CI), Publish (GHCR) & Promote
 
 on:
   push:
@@ -28,8 +28,14 @@ env:
   REGISTRY: ghcr.io
 
 jobs:
+  # Gate EVERY container build and production rollout on the full CI suite passing
+  ci-gate:
+    name: Mandatory CI Verification Gate
+    uses: ./.github/workflows/ci.yml
+
   build-and-push:
     name: Build & Push ${{ matrix.service }} Image to GHCR
+    needs: ci-gate
     runs-on: ubuntu-latest
     strategy:
       fail-fast: false
@@ -148,33 +154,49 @@ jobs:
       url: ${{ vars.PROD_APP_URL || 'https://djangoair.example.com' }}
     steps:
       - uses: actions/checkout@v7
+      - name: Compute immutable release image tag
+        id: release
+        run: |
+          if [[ "${GITHUB_REF}" == refs/tags/v* ]]; then
+            echo "image_tag=${GITHUB_REF_NAME}" >> "${GITHUB_OUTPUT}"
+          else
+            echo "image_tag=sha-${GITHUB_SHA::7}" >> "${GITHUB_OUTPUT}"
+          fi
       - name: Verify production release manifest
         env:
-          IMAGE_TAG: ${{ github.ref_name == 'main' && 'latest' || github.ref_name }}
+          IMAGE_TAG: ${{ steps.release.outputs.image_tag }}
         run: |
-          echo "Promoting ${IMAGE_TAG} (sha-${GITHUB_SHA::7}) to PRODUCTION environment"
+          echo "Promoting immutable IMAGE_TAG=${IMAGE_TAG} to PRODUCTION environment"
           docker compose -f docker-compose.yml -f docker-compose.prod.yml --profile backups --profile observability config -q
-      - name: Deploy to production server over SSH (if configured)
+      - name: Deploy to production server over SSH (pinned known_hosts)
         env:
           DEPLOY_HOST: ${{ secrets.DEPLOY_HOST }}
           DEPLOY_USER: ${{ secrets.DEPLOY_USER }}
           DEPLOY_SSH_KEY: ${{ secrets.DEPLOY_SSH_KEY }}
+          DEPLOY_SSH_KNOWN_HOSTS: ${{ secrets.DEPLOY_SSH_KNOWN_HOSTS }}
           DEPLOY_PORT: ${{ secrets.DEPLOY_PORT }}
-          IMAGE_TAG: ${{ github.ref_name == 'main' && 'latest' || github.ref_name }}
+          IMAGE_TAG: ${{ steps.release.outputs.image_tag }}
         run: |
           if [ -z "${DEPLOY_HOST:-}" ] || [ -z "${DEPLOY_USER:-}" ] || [ -z "${DEPLOY_SSH_KEY:-}" ]; then
             echo "DEPLOY_HOST / DEPLOY_USER / DEPLOY_SSH_KEY not configured; skipping automated SSH deploy."
             exit 0
           fi
+          if [ -z "${DEPLOY_SSH_KNOWN_HOSTS:-}" ]; then
+            echo "ERROR: DEPLOY_SSH_KNOWN_HOSTS secret must be set for StrictHostKeyChecking=yes (prevents MITM)." >&2
+            exit 1
+          fi
           mkdir -p ~/.ssh
           chmod 700 ~/.ssh
           printf '%s\n' "${DEPLOY_SSH_KEY}" > ~/.ssh/deploy_key
           chmod 600 ~/.ssh/deploy_key
+          printf '%s\n' "${DEPLOY_SSH_KNOWN_HOSTS}" > ~/.ssh/known_hosts
+          chmod 600 ~/.ssh/known_hosts
           PORT="${DEPLOY_PORT:-22}"
-          echo "Deploying IMAGE_TAG=${IMAGE_TAG} to ${DEPLOY_USER}@${DEPLOY_HOST}:${PORT}..."
+          echo "Deploying immutable IMAGE_TAG=${IMAGE_TAG} to ${DEPLOY_USER}@${DEPLOY_HOST}:${PORT}..."
           ssh -i ~/.ssh/deploy_key \
             -p "${PORT}" \
-            -o StrictHostKeyChecking=accept-new \
+            -o StrictHostKeyChecking=yes \
+            -o UserKnownHostsFile=~/.ssh/known_hosts \
             -o BatchMode=yes \
             -o ConnectTimeout=15 \
             "${DEPLOY_USER}@${DEPLOY_HOST}" \

@@ -31,7 +31,7 @@ class MaintenanceLog(models.Model):
 
     id = models.UUIDField(primary_key=True, default=uuid.uuid4, editable=False)
     airplane = models.ForeignKey(
-        Airplane, on_delete=models.CASCADE, related_name="maintenance_logs"
+        Airplane, on_delete=models.PROTECT, related_name="maintenance_logs"
     )
     check_type = models.CharField(
         max_length=24, choices=MaintenanceCheckType.choices, default=MaintenanceCheckType.A_CHECK

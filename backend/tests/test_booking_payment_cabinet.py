@@ -97,29 +97,39 @@ def test_customer_search_booking_emulated_payment_email_and_cabinet(
     assert paid.data["booking"]["status"] == BookingStatus.PAID
     assert paid.data["payment"]["status"] == PaymentStatus.SUCCEEDED
     assert paid.data["new_cabinet_account"] is True
+    access_token = paid.data["access_token"]
 
-    # Verify invoice endpoint
+    # Verify invoice endpoint requires auth or signed guest access_token (C-3)
     payment_id = paid.data["payment"]["id"]
-    inv = api_client.get(f"/api/v1/payments/{payment_id}/invoice/")
+    assert api_client.get(f"/api/v1/payments/{payment_id}/invoice/").status_code == 401
+    inv = api_client.get(f"/api/v1/payments/{payment_id}/invoice/?access_token={access_token}")
     assert inv.status_code == 200
     assert inv.data["total"] == "468.00"
     assert len(inv.data["items"]) == 2
 
-    # Verify Celery email sent + EmailLog created + extract generated cabinet password
+    # Verify Celery email sent + EmailLog created + extract signed one-time password setup link
     assert len(mail.outbox) == 1
     assert EmailLog.objects.filter(
         recipient="guest.traveler@example.com", status=EmailLog.Status.SENT
     ).exists()
     email_body = mail.outbox[0].body
     assert ticket_code in email_body
-    match = re.search(r"Temporary Password:\s*(\S+)", email_body)
+    match = re.search(r"uid=([^&\s]+)&token=([^\s]+)", email_body)
     assert match is not None
-    temp_password = match.group(1)
+    setup_uid, setup_token = match.group(1), match.group(2)
 
-    # 6. Log into Personal Cabinet using emailed credentials & perform online check-in
+    # 6. Complete one-time password setup & log into Personal Cabinet
+    guest_pwd = "GuestStrong#2026!"
+    setup_resp = api_client.post(
+        "/api/v1/auth/password/reset/confirm/",
+        {"uid": setup_uid, "token": setup_token, "new_password": guest_pwd},
+        format="json",
+    )
+    assert setup_resp.status_code == 200
+
     login = api_client.post(
         "/api/v1/auth/login/",
-        {"email": "guest.traveler@example.com", "password": temp_password},
+        {"email": "guest.traveler@example.com", "password": guest_pwd},
         format="json",
     )
     assert login.status_code == 200
