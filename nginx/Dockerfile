@@ -1,9 +1,10 @@
-FROM node:26-alpine AS frontend-builder
+FROM node:22-alpine AS frontend-builder
 
 WORKDIR /frontend
 COPY frontend/package.json frontend/package-lock.json ./
 RUN npm ci
 COPY frontend/ ./
+ENV ENABLE_DEMO_CREDS=false
 RUN npm run build
 
 FROM nginx:1.29-alpine

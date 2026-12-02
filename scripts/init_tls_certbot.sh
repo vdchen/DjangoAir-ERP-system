@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # =============================================================================
-# DjangoAir ERP — First-Boot Let's Encrypt TLS Bootstrap & Auto-Renewal Setup
+# DjangoAir ERP — Zero-Downtime Let's Encrypt TLS Bootstrap & Auto-Renewal Setup
 #
 # Usage:
 #   sudo ./scripts/init_tls_certbot.sh <domain> <admin_email>
@@ -9,10 +9,11 @@
 #   sudo ./scripts/init_tls_certbot.sh djangoair-erp.duckdns.org you@example.com
 #
 # Notes:
+#   - Uses zero-downtime --webroot (-w /var/www/certbot) whenever Nginx is already
+#     running on port 80; falls back to --standalone only on bare first-boot.
+#   - Removes legacy pre/post nginx stop/start hooks that caused renewal outages.
 #   - Copies dereferenced fullchain.pem & privkey.pem into /opt/djangoair/certs/
-#     so Docker bind-mounts never break on Let's Encrypt relative symlinks.
-#   - Installs Certbot pre/post/deploy hooks so automatic systemd renewals work
-#     hands-free and reload Nginx immediately.
+#     and sends `nginx -s reload` inside the running Nginx container.
 # =============================================================================
 set -euo pipefail
 
@@ -31,6 +32,9 @@ EMAIL="$2"
 APP_DIR="${APP_DIR:-/opt/djangoair}"
 DEPLOY_USER="${DEPLOY_USER:-deploy}"
 CERTS_DIR="${APP_DIR}/certs"
+WEBROOT_DIR="${CERTBOT_WEBROOT:-/var/www/certbot}"
+
+install -d -m 0755 -o root -g root "${WEBROOT_DIR}"
 
 sync_certs() {
   local live_dir="/etc/letsencrypt/live/${DOMAIN}"
@@ -39,46 +43,55 @@ sync_certs() {
     exit 1
   fi
   install -d -m 0750 -o "${DEPLOY_USER}" -g "${DEPLOY_USER}" "${CERTS_DIR}"
-  # Dereference Let's Encrypt symlinks so Nginx inside Docker reads real files
   install -m 0644 -o "${DEPLOY_USER}" -g "${DEPLOY_USER}" "${live_dir}/fullchain.pem" "${CERTS_DIR}/fullchain.pem"
   install -m 0600 -o "${DEPLOY_USER}" -g "${DEPLOY_USER}" "${live_dir}/privkey.pem" "${CERTS_DIR}/privkey.pem"
 }
 
-echo "==> Checking whether port 80 is temporarily held by a running Nginx container..."
-NGINX_CONTAINER_ID=""
+NGINX_RUNNING="false"
 if command -v docker >/dev/null 2>&1; then
-  NGINX_CONTAINER_ID="$(docker ps -q --filter 'publish=80' | head -n 1 || true)"
-  if [ -n "${NGINX_CONTAINER_ID}" ]; then
-    echo "    Temporarily stopping container ${NGINX_CONTAINER_ID} for ACME HTTP-01 challenge..."
-    docker stop "${NGINX_CONTAINER_ID}" >/dev/null
+  if [ -n "$(docker ps -q --filter 'publish=80' | head -n 1 || true)" ]; then
+    NGINX_RUNNING="true"
   fi
 fi
 
-echo "==> Requesting Let's Encrypt TLS certificate for ${DOMAIN}..."
-certbot certonly \
-  --standalone \
-  --preferred-challenges http \
-  -d "${DOMAIN}" \
-  --email "${EMAIL}" \
-  --agree-tos \
-  --non-interactive \
-  --keep-until-expiring
+if [ "${NGINX_RUNNING}" = "true" ]; then
+  echo "==> Nginx is running on port 80; using zero-downtime --webroot (${WEBROOT_DIR})..."
+  certbot certonly \
+    --webroot \
+    -w "${WEBROOT_DIR}" \
+    -d "${DOMAIN}" \
+    --email "${EMAIL}" \
+    --agree-tos \
+    --non-interactive \
+    --keep-until-expiring
+else
+  echo "==> First-boot (port 80 free); requesting initial cert with --standalone..."
+  certbot certonly \
+    --standalone \
+    --preferred-challenges http \
+    -d "${DOMAIN}" \
+    --email "${EMAIL}" \
+    --agree-tos \
+    --non-interactive \
+    --keep-until-expiring
+
+  # Switch renewal config to webroot so future renewals never need to stop Nginx!
+  RENEWAL_CONF="/etc/letsencrypt/renewal/${DOMAIN}.conf"
+  if [ -f "${RENEWAL_CONF}" ]; then
+    sed -i 's/^authenticator = standalone/authenticator = webroot/' "${RENEWAL_CONF}"
+    if ! grep -q '^webroot_path' "${RENEWAL_CONF}"; then
+      printf '\nwebroot_path = %s,\n[[webroot_map]]\n%s = %s\n' "${WEBROOT_DIR}" "${DOMAIN}" "${WEBROOT_DIR}" >> "${RENEWAL_CONF}"
+    fi
+  fi
+fi
 
 echo "==> Installing dereferenced certificates into ${CERTS_DIR}..."
 sync_certs
 
-echo "==> Installing automated Certbot renewal hooks..."
-install -d -m 0755 /etc/letsencrypt/renewal-hooks/pre /etc/letsencrypt/renewal-hooks/post /etc/letsencrypt/renewal-hooks/deploy
-
-cat > /etc/letsencrypt/renewal-hooks/pre/stop-djangoair-nginx.sh <<EOF
-#!/usr/bin/env bash
-set -euo pipefail
-if command -v docker >/dev/null 2>&1 && [ -f "${APP_DIR}/.env.prod" ]; then
-  cd "${APP_DIR}"
-  docker compose --env-file .env.prod -f docker-compose.yml -f docker-compose.prod.yml stop nginx >/dev/null 2>&1 || true
-fi
-EOF
-chmod 0755 /etc/letsencrypt/renewal-hooks/pre/stop-djangoair-nginx.sh
+echo "==> Removing legacy stop/start outage hooks and installing zero-downtime deploy reload hook..."
+install -d -m 0755 /etc/letsencrypt/renewal-hooks/deploy
+rm -f /etc/letsencrypt/renewal-hooks/pre/stop-djangoair-nginx.sh
+rm -f /etc/letsencrypt/renewal-hooks/post/start-djangoair-nginx.sh
 
 cat > /etc/letsencrypt/renewal-hooks/deploy/reload-djangoair-nginx.sh <<EOF
 #!/usr/bin/env bash
@@ -86,27 +99,21 @@ set -euo pipefail
 install -d -m 0750 -o "${DEPLOY_USER}" -g "${DEPLOY_USER}" "${CERTS_DIR}"
 install -m 0644 -o "${DEPLOY_USER}" -g "${DEPLOY_USER}" "/etc/letsencrypt/live/${DOMAIN}/fullchain.pem" "${CERTS_DIR}/fullchain.pem"
 install -m 0600 -o "${DEPLOY_USER}" -g "${DEPLOY_USER}" "/etc/letsencrypt/live/${DOMAIN}/privkey.pem" "${CERTS_DIR}/privkey.pem"
+if command -v docker >/dev/null 2>&1 && [ -f "${APP_DIR}/.env.prod" ]; then
+  cd "${APP_DIR}"
+  docker compose --env-file .env.prod -f docker-compose.yml -f docker-compose.prod.yml exec -T nginx nginx -s reload >/dev/null 2>&1 || true
+fi
 EOF
 chmod 0755 /etc/letsencrypt/renewal-hooks/deploy/reload-djangoair-nginx.sh
 
-cat > /etc/letsencrypt/renewal-hooks/post/start-djangoair-nginx.sh <<EOF
-#!/usr/bin/env bash
-set -euo pipefail
-if command -v docker >/dev/null 2>&1 && [ -f "${APP_DIR}/.env.prod" ]; then
-  cd "${APP_DIR}"
-  docker compose --env-file .env.prod -f docker-compose.yml -f docker-compose.prod.yml start nginx >/dev/null 2>&1 || true
-fi
-EOF
-chmod 0755 /etc/letsencrypt/renewal-hooks/post/start-djangoair-nginx.sh
-
-if [ -n "${NGINX_CONTAINER_ID}" ]; then
-  echo "==> Restarting previously running Nginx container..."
-  docker start "${NGINX_CONTAINER_ID}" >/dev/null || true
+if [ "${NGINX_RUNNING}" = "true" ] && [ -f "${APP_DIR}/.env.prod" ]; then
+  echo "==> Reloading Nginx gracefully with updated certificates..."
+  (cd "${APP_DIR}" && docker compose --env-file .env.prod -f docker-compose.yml -f docker-compose.prod.yml exec -T nginx nginx -s reload) || true
 fi
 
 echo "==> Verifying Certbot systemd renewal timer..."
 systemctl is-enabled certbot.timer >/dev/null 2>&1 || systemctl enable --now certbot.timer || true
 
 echo ""
-echo "TLS certificate issued and ready at ${CERTS_DIR}!"
+echo "Zero-downtime TLS certificates ready at ${CERTS_DIR}!"
 echo "Next step: cd ${APP_DIR} && ./scripts/deploy_prod.sh"
