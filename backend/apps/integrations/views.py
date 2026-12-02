@@ -17,7 +17,7 @@ from .serializers import (
 from .tasks import relay_outbox_event
 
 
-class _BoundedListMixin:
+class _BoundedListAPIView(generics.ListAPIView):
     """Cap unpaginated legacy list responses while allowing full ?page= pagination."""
 
     unpaginated_limit = 100
@@ -32,7 +32,7 @@ class _BoundedListMixin:
         return Response(serializer.data)
 
 
-class WebhookSubscriptionListCreateView(_BoundedListMixin, generics.ListCreateAPIView):
+class WebhookSubscriptionListCreateView(_BoundedListAPIView, generics.CreateAPIView):
     queryset = WebhookSubscription.objects.all()
     serializer_class = WebhookSubscriptionSerializer
     permission_classes = [IsSupervisor]
@@ -45,7 +45,7 @@ class WebhookSubscriptionDetailView(generics.RetrieveUpdateDestroyAPIView):
     permission_classes = [IsSupervisor]
 
 
-class WebhookDeliveryListView(_BoundedListMixin, generics.ListAPIView):
+class WebhookDeliveryListView(_BoundedListAPIView):
     queryset = WebhookDelivery.objects.select_related("subscription").all()
     serializer_class = WebhookDeliverySerializer
     permission_classes = [IsSupervisor]
@@ -53,7 +53,7 @@ class WebhookDeliveryListView(_BoundedListMixin, generics.ListAPIView):
     unpaginated_limit = 50
 
 
-class OutboxEventListView(_BoundedListMixin, generics.ListAPIView):
+class OutboxEventListView(_BoundedListAPIView):
     serializer_class = OutboxEventSerializer
     permission_classes = [IsSupervisor]
     pagination_class = OptionalPageNumberPagination

@@ -4,23 +4,33 @@ from django.conf import settings
 from django.db import transaction
 from google.auth.transport import requests as google_requests
 from google.oauth2 import id_token as google_id_token
-from rest_framework import status
-from rest_framework.exceptions import APIException, AuthenticationFailed, ValidationError
+
+from apps.integrations.exceptions import (
+    DomainAuthenticationError as AuthenticationFailed,
+)
+from apps.integrations.exceptions import (
+    DomainConflictError,
+)
+from apps.integrations.exceptions import (
+    DomainValidationError as ValidationError,
+)
 
 from .models import CustomerProfile, SocialAccount, SocialProvider, User, UserRole
 
 ALLOWED_GOOGLE_ISSUERS = frozenset({"accounts.google.com", "https://accounts.google.com"})
 
 
-class GoogleAccountLinkConflictError(APIException):
+class GoogleAccountLinkConflictError(DomainConflictError):
     """Raised when unauthenticated Google login matches an existing password-protected account (OWASP H-5)."""
 
-    status_code = status.HTTP_409_CONFLICT
-    default_detail = (
-        "An account with this email already exists with a password. "
-        "Sign in with your password and link Google from your Personal Cabinet."
-    )
-    default_code = "oauth_account_exists"
+    def __init__(
+        self,
+        detail: str = (
+            "An account with this email already exists with a password. "
+            "Sign in with your password and link Google from your Personal Cabinet."
+        ),
+    ) -> None:
+        super().__init__(detail, status_code=409)
 
 
 @dataclass
@@ -104,16 +114,16 @@ def authenticate_or_link_google_user(identity: GoogleIdentity) -> tuple[User, bo
         .first()
     )
     if existing_link:
-        user = existing_link.user
-        if not user.is_active:
+        linked_user = existing_link.user
+        if not linked_user.is_active:
             raise AuthenticationFailed("Account is disabled.")
-        if user.role != UserRole.CUSTOMER or user.is_staff or user.is_superuser:
+        if linked_user.role != UserRole.CUSTOMER or linked_user.is_staff or linked_user.is_superuser:
             raise AuthenticationFailed("Google sign-in is only available for customer accounts.")
-        return user, False
+        return linked_user, False
 
-    user = User.objects.filter(email__iexact=identity.email).first()
+    existing_user = User.objects.filter(email__iexact=identity.email).first()
     created = False
-    if not user:
+    if existing_user is None:
         user = User.objects.create_user(
             email=identity.email,
             password=None,
@@ -123,6 +133,7 @@ def authenticate_or_link_google_user(identity: GoogleIdentity) -> tuple[User, bo
         )
         created = True
     else:
+        user = existing_user
         if not user.is_active:
             raise AuthenticationFailed("Account is disabled.")
         if user.role != UserRole.CUSTOMER or user.is_staff or user.is_superuser:

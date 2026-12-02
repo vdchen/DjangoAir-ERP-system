@@ -296,13 +296,13 @@ class Command(BaseCommand):
             ("FA-004", "Kenji", "Takahashi", CrewRole.FLIGHT_ATTENDANT, "CC-10412", []),
         ]
         seeded_crew = {}
-        for emp_code, fn, ln, role, lic, models_list in crew_spec:
+        for emp_code, fn, ln, crew_role, lic, models_list in crew_spec:
             cm, _ = CrewMember.objects.get_or_create(
                 employee_code=emp_code,
                 defaults={
                     "first_name": fn,
                     "last_name": ln,
-                    "role": role,
+                    "role": crew_role,
                     "license_number": lic,
                     "qualified_models": models_list,
                     "is_active": True,

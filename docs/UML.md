@@ -191,48 +191,50 @@ classDiagram
 
 ```mermaid
 stateDiagram-v2
-    [*] --> RESERVED: Booking created (seats locked)
-    RESERVED --> PAID: Emulated payment succeeded
-    RESERVED --> CANCELLED: Payment failed or expired
+    [*] --> RESERVED: Booking created (OF self seat lock)
+    RESERVED --> PAID: Stripe Elements / Balance / Emulated payment succeeded
+    RESERVED --> CANCELLED: Unpaid booking expired (15m Celery Beat) or cancelled
     PAID --> CHECKED_IN: Online check-in or Check-in Manager
-    CHECKED_IN --> BOARDED: Gate Manager scans ticket_code
-    PAID --> CANCELLED: Flight cancelled by Supervisor
-    CHECKED_IN --> CANCELLED: Flight cancelled by Supervisor
+    CHECKED_IN --> BOARDED: Gate Manager scans ticket_code (aircraft ACTIVE)
+    PAID --> CANCELLED: Flight cancelled by Supervisor or Copilot HITL rebooking
+    CHECKED_IN --> CANCELLED: Flight cancelled by Supervisor or Copilot HITL rebooking
     BOARDED --> [*]
     CANCELLED --> [*]
 ```
 
-## 3. Booking, Payment & Async Event Sequence Diagram
+## 3. Booking, Lock-Free Stripe Payment & Outbox Sequence Diagram
 
 ```mermaid
 sequenceDiagram
     actor Customer
-    participant CustomerSPA as Customer SPA
-    participant Django as Django API
-    participant Gateway as Emulated Payment Gateway
+    participant CustomerSPA as Customer SPA (Stripe Elements)
+    participant Django as Django API (Gunicorn)
+    participant Stripe as Stripe Gateway
+    participant Outbox as PostgreSQL OutboxEvent
     participant Celery as Celery Worker
-    participant Redis as Redis PubSub
-    participant FlaskWS as Flask Mobile WS
-    participant WebhookMock as Flask Webhook Mock
+    participant Redis as Redis Broker/PubSub
+    participant FlaskWS as Hardened Mobile WS
+    participant WebhookMock as Hardened Webhook Receiver
 
-    Customer->>CustomerSPA: Search (Destination, Date, Passengers)
+    Customer->>CustomerSPA: Search (Origin/Destination, Date, Passengers)
     CustomerSPA->>Django: GET /api/v1/flights/search/
-    Django-->>CustomerSPA: Matching flights + seats + options
+    Django-->>CustomerSPA: Matching flights + cabin availability + options
 
-    Customer->>CustomerSPA: Select seats, options, passengers
-    CustomerSPA->>Django: POST /api/v1/bookings/
-    Django-->>CustomerSPA: 201 Booking (RESERVED) + total
+    Customer->>CustomerSPA: Hold seats (Redis Lua) & submit passengers
+    CustomerSPA->>Django: POST /api/v1/bookings/ (Idempotency-Key)
+    Django-->>CustomerSPA: 201 Booking (RESERVED) + signed access_token
 
-    Customer->>CustomerSPA: Submit payment card
-    CustomerSPA->>Django: POST /api/v1/payments/charge/
-    Django->>Gateway: process_charge(card, amount)
-    Gateway-->>Django: SUCCEEDED + transaction_id + invoice_number
-    Django->>Celery: enqueue send_booking_confirmation_email
-    Django->>Redis: PUBLISH djangoair:events (booking.confirmed)
-    Django->>Celery: enqueue dispatch_webhook_event
-    Django-->>CustomerSPA: 200 PAID + tickets + invoice
+    CustomerSPA->>Django: POST /api/v1/payments/create-intent/ (outside DB locks)
+    Django->>Stripe: Create PaymentIntent
+    Stripe-->>CustomerSPA: client_secret -> Stripe Elements confirms card in browser
+    CustomerSPA->>Django: POST /api/v1/payments/charge/ (payment_intent_id, Idempotency-Key)
+    Django->>Stripe: Verify PaymentIntent (outside DB transaction)
+    Django->>Outbox: Atomic TX: PAID + Miles + INSERT OutboxEvent
+    Django-->>CustomerSPA: 200 PAID + tickets + signed invoice PDF link
 
-    Celery-->>Customer: Email tickets, bill & cabinet credentials
-    Redis-->>FlaskWS: Broadcast booking.confirmed to flight room
-    Celery->>WebhookMock: POST /mock-webhook/events (HMAC signed)
+    Django->>Celery: transaction.on_commit -> relay_outbox_event + confirmation email
+    Celery-->>Customer: Email tickets, PDF invoice & signed password-setup link
+    Celery->>Redis: PUBLISH djangoair:events (PII-redacted)
+    Redis-->>FlaskWS: Push flight_event to authorized flight/ticket rooms
+    Celery->>WebhookMock: SSRF-validated POST /mock-webhook/events (HMAC-V2 + Timestamp)
 ```

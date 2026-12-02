@@ -15,7 +15,7 @@ _SENTRY_CONFIGURED = False
 
 def scrub_sentry_event(event: Any, _hint: dict[str, Any] | None = None) -> Any:
     """Apply deep recursive GDPR PII and secret redaction to Sentry payloads before transmission."""
-    from apps.integrations.logging_utils import redact_pii, scrub_sensitive_structure
+    from apps.integrations.pii import redact_pii, scrub_sensitive_structure
 
     if not isinstance(event, dict):
         return event

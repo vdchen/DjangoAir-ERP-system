@@ -6,9 +6,9 @@ DjangoAir isolates runtime behavior, secrets, container images, and deployment s
 
 ```mermaid
 flowchart LR
-    Feature["feat/* branch"] -->|"PR + CI Gate"| Dev["dev branch -> GHCR :dev -> Dev Env"]
-    Dev -->|"PR + CI Gate"| Staging["staging branch -> GHCR :staging -> Staging Env"]
-    Staging -->|"PR + CI Gate + Review"| Main["main branch / v*.*.* tag -> GHCR :semver -> Production Env"]
+    Feature["feat/* or hardening/* branch"] -->|"PR + CI Gate"| Dev["dev branch -> CI Gate -> GHCR :dev"]
+    Dev -->|"PR + CI Gate"| Staging["staging branch -> CI Gate -> GHCR :staging"]
+    Staging -->|"PR + CI Gate + Review"| Main["main branch / v*.*.* tag -> CI Gate -> GHCR :sha / :semver -> Production EC2"]
 ```
 
 ## 2. Environment Matrix
@@ -19,12 +19,13 @@ flowchart LR
 | **Compose Override** | `docker-compose.test.yml` | `docker-compose.dev.yml` | `docker-compose.staging.yml` | `docker-compose.prod.yml` |
 | **Env Template** | `.env.test.example` | `.env.dev.example` | `.env.staging.example` | `.env.prod.example` |
 | **`DEBUG`** | `False` | `True` | `False` | `False` |
-| **Cache Backend** | `LocMemCache` | `LocMemCache` | `RedisCache` | `RedisCache` |
-| **Database Storage** | Ephemeral `tmpfs` | Named Docker volume | Persistent volume / Managed DB | Managed PostgreSQL + Backups |
-| **Email Backend** | In-memory (`locmem`) | Mailpit SMTP (`:8025`) | Staging SMTP Relay | Production Transactional SMTP |
-| **Demo Data Seeding** | In test fixtures | Automatic on startup | Automatic on startup | **Disabled** (`APP_ENV=prod`) |
-| **Container Images** | Local build | Local build + bind mounts | `ghcr.io/.../<svc>:staging` | Immutable `ghcr.io/.../<svc>:vX.Y.Z` |
-| **Security Headers** | Relaxed | Relaxed | HSTS (1h), Secure Cookies, Proxy SSL | HSTS Preload (1y), Strict Hosts/CORS |
+| **Cache & Broker Redis** | Real Redis (`USE_REDIS_FOR_TESTS=1`) or LocMem | `redis` (local) | Password-protected `redis` + `redis_cache` | Split password-protected `redis` (AOF `noeviction`) + `redis_cache` (`allkeys-lru`) |
+| **Payment Provider** | `emulated` | `emulated` / `stripe` | `stripe` (or test keys) | **Strict `stripe` only** (fail-fast in `prod.py`) |
+| **Swagger UI (`/api/v1/docs/`)** | Open (tests) | Open (dev) | Admin-gated (`ENABLE_API_DOCS=1`) | Self-hosted WhiteNoise sidecar, **Admin-gated** (`IsAdminUser`) |
+| **Demo Data Seeding** | In test fixtures | Automatic on startup | **Disabled** (manual CLI only) | **Disabled** (`APP_ENV=prod`) |
+| **Database Storage & Backups** | Ephemeral `tmpfs` | Named Docker volume | Persistent volume | Persistent volume + daily `03:00 UTC` one-shot backup + optional S3 SSE |
+| **Container Images** | Local build | Local build + bind mounts | `ghcr.io/.../<svc>:staging` + `sha-<7>` | Immutable `ghcr.io/.../<svc>:sha-<7>` / `:vX.Y.Z` |
+| **Security Headers** | Relaxed | Relaxed | HSTS (1h), Secure Cookies, Proxy SSL | HSTS Preload (1y), Strict CSP (zero `'unsafe-inline'` scripts), Stripe Elements allowlist |
 | **Health Probes** | `/api/v1/health/{live,ready}/` | `/api/v1/health/{live,ready}/` | `/api/v1/health/{live,ready}/` | `/api/v1/health/{live,ready}/` |
 
 ## 3. Running Each Environment Locally
@@ -33,35 +34,24 @@ flowchart LR
 # Development (bind-mounted live reload, Mailpit :8025, exposed Postgres/Redis)
 make up-dev
 
-# Isolated Test Suite (ephemeral tmpfs PostgreSQL + Redis + coverage)
+# Isolated Test Suite (ephemeral tmpfs PostgreSQL 16 + real Redis 7 + >=90% honest coverage)
 make test-env
 
-# Staging Preview (production-like settings + resource limits)
+# Staging Preview (production-like settings, celery_beat included, resource limits)
 cp .env.staging.example .env.staging
 ENV_FILE=.env.staging docker compose -f docker-compose.yml -f docker-compose.staging.yml up -d
 
-# Production (pinned immutable GHCR release tag)
+# Production (pinned immutable GHCR release tag + automatic rollback via deploy_prod.sh)
 cp .env.prod.example .env.prod
-ENV_FILE=.env.prod IMAGE_TAG=v1.0.0 docker compose -f docker-compose.yml -f docker-compose.prod.yml pull
-ENV_FILE=.env.prod IMAGE_TAG=v1.0.0 docker compose -f docker-compose.yml -f docker-compose.prod.yml up -d
+IMAGE_TAG=v1.3.0 ./scripts/deploy_prod.sh
 
 # Validate all 5 Compose configurations at once
 make validate-envs
 ```
 
-## 4. Recommended GitHub Repository Settings (Enterprise Governance)
+## 4. Enterprise CI/CD & Repository Governance
 
-1. **Create Long-Lived Branches**: Create `dev` and `staging` from `main` to enable multi-stage promotion (`feat/*` -> `dev` -> `staging` -> `main`).
-2. **Branch Protection Rules**:
-   - **`main`**: Require Pull Request + 1 approving review + all CI status checks (`Backend Lint, Security & Pytest`, `Flask Mobile WS & Webhook Mock Tests`, `Frontend Webpack Production Build`, `Multi-Environment Docker Compose Validation`). Disallow force-pushes.
-   - **`staging` & `dev`**: Require CI status checks to pass before merging.
-3. **GitHub Environments** (`Settings -> Environments`):
-   - `dev`: Auto-deploys on push to `dev`. Optional secret: `DEV_DEPLOY_WEBHOOK_URL`, variable `DEV_APP_URL`.
-   - `staging`: Auto-deploys on push to `staging`. Optional secret: `STAGING_DEPLOY_WEBHOOK_URL`, variable `STAGING_APP_URL`.
-   - `production`: Enable **Required Reviewers** (manual approval gate before prod rollout) and restrict deployment branches to `main` and `v*.*.*` tags. Optional secret: `PROD_DEPLOY_WEBHOOK_URL`, variable `PROD_APP_URL`.
-
-## 5. Enterprise CI/CD Conventions Enforced
-- **PR-Driven CI (No Duplicate Runs)**: `.github/workflows/ci.yml` runs on every `pull_request` into `dev`, `staging`, or `main` (covering `feat/*`, `fix/*`, `hotfix/*`, `chore/*`, `dependabot/*`) and on direct merges (`push`) to `[dev, staging, main]`, with `cancel-in-progress: true` for superseded PR pushes.
-- **PR Docker Build Gate (`push: false`)**: Every PR verifies all 4 Dockerfiles (`backend`, `mobile_ws`, `webhook_mock`, `nginx`) build cleanly using GHA cache before merge, without polluting GHCR with unmerged PR tags.
-- **Serialized CD Promotions**: `.github/workflows/cd.yml` uses `cancel-in-progress: false` per branch so deployments to `dev`, `staging`, and `production` never race, and only pushes images to GHCR from `[dev, staging, main]` and `v*.*.*` tags.
-- **Automated Dependency Updates**: `.github/dependabot.yml` opens weekly update PRs against `dev` for `pip`, `npm`, `docker`, and `github-actions`, validated automatically by `ci.yml`.
+- **CI-Gated CD (`.github/workflows/cd.yml` → `ci.yml` via `workflow_call`)**: Production and staging image builds/deployments NEVER execute in parallel with CI. The `ci-gate` job must pass completely (Ruff, Mypy with `django-stubs`/`drf-stubs`, Bandit SAST, AST migration safety gate, real Postgres 16 + real Redis 7 Pytest with honest `>=90%` coverage excluding migrations, 26-case Copilot eval gate, `mobile_ws` >=85% & `webhook_mock` >=90% tests, Frontend Vitest + zero-demo-creds prod bundle check, Playwright E2E, and **blocking Trivy `CRITICAL,HIGH` CVE scans** across all 4 images) before GHCR pushes or SSH deployment begin.
+- **Immutable Tags & Automatic Rollback**: CD publishes both mutable environment tags and immutable `sha-<7>` / `vX.Y.Z` release tags. `scripts/deploy_prod.sh` validates required v1.3 secrets pre-flight, runs migrations in a single isolated one-shot container, records `.last_good_image_tag`, and automatically rolls back on health-check failure.
+- **Pinned SSH Host Verification**: Automated EC2 deploys use `StrictHostKeyChecking=yes` against the `DEPLOY_SSH_KNOWN_HOSTS` secret (eliminating TOFU MITM risks).
+- **Dependabot Policy (`.github/dependabot.yml`)**: Weekly grouped dependency PRs target `dev` across `backend/`, `services/mobile_ws/`, `services/webhook_mock/`, `frontend/`, `e2e/`, Dockerfiles, and GitHub Actions, respecting Python 3.12, Node 22 LTS, and Django 5.2 LTS baselines.

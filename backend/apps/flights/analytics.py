@@ -116,9 +116,11 @@ def compute_supervisor_analytics(*, days: int = 30) -> dict:
         orig = r["origin__code"]
         dest = r["destination__code"]
         cap = r["total_capacity"] or 0
-        t_info = ticket_map.get((orig, dest), {})
-        sold = t_info.get("seats_sold") or 0
-        rev = (t_info.get("revenue") or Decimal("0.00")).quantize(Decimal("0.01"))
+        t_info = ticket_map.get((orig, dest))
+        sold = int(t_info["seats_sold"] or 0) if t_info is not None else 0
+        rev = ((t_info["revenue"] if t_info is not None else None) or Decimal("0.00")).quantize(
+            Decimal("0.01")
+        )
         lf = round((sold / cap) * 100.0, 2) if cap else 0.0
         total_seats_sold += sold
         total_capacity_all += cap

@@ -150,6 +150,7 @@ REST_FRAMEWORK = {
         "privacy": os.environ.get("THROTTLE_RATE_PRIVACY", "30/min"),
     },
     "DEFAULT_SCHEMA_CLASS": "drf_spectacular.openapi.AutoSchema",
+    "EXCEPTION_HANDLER": "apps.integrations.exceptions.domain_exception_handler",
 }
 
 SIMPLE_JWT = {

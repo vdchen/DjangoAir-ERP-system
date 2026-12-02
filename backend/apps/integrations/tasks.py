@@ -2,7 +2,9 @@ import json
 import logging
 import threading
 import time
+import uuid
 from datetime import timedelta
+from functools import partial
 
 import redis
 import requests
@@ -50,14 +52,15 @@ def dispatch_webhook_event(
     event_type: str,
     envelope: dict,
     *,
-    outbox_event_id: str | None = None,
+    outbox_event_id: str | uuid.UUID | None = None,
 ) -> dict:
     subscriptions = list(WebhookSubscription.objects.filter(is_active=True))
+    outbox_uuid = uuid.UUID(str(outbox_event_id)) if outbox_event_id else None
     already_delivered_ids: set = set()
-    if outbox_event_id:
+    if outbox_uuid:
         already_delivered_ids = set(
             WebhookDelivery.objects.filter(
-                outbox_event_id=outbox_event_id,
+                outbox_event_id=outbox_uuid,
                 success=True,
             ).values_list("subscription_id", flat=True)
         )
@@ -156,6 +159,7 @@ def relay_outbox_event(outbox_id: str) -> dict:
     network delivery outside any DB transaction, then short row-locked finalization.
     """
     lease_seconds = int(getattr(settings, "OUTBOX_LEASE_SECONDS", 120))
+    now = timezone.now()
     with transaction.atomic():
         outbox = (
             OutboxEvent.objects.select_for_update(of=("self",), skip_locked=True)
@@ -164,10 +168,17 @@ def relay_outbox_event(outbox_id: str) -> dict:
         )
         if not outbox or outbox.status == OutboxStatus.PUBLISHED:
             return {"status": "skipped", "outbox_id": outbox_id}
+        if (
+            outbox.status == OutboxStatus.PROCESSING
+            and outbox.next_retry_at is not None
+            and outbox.next_retry_at > now
+        ):
+            return {"status": "skipped", "outbox_id": outbox_id, "reason": "in_flight"}
 
+        outbox.status = OutboxStatus.PROCESSING
         outbox.attempts += 1
-        outbox.next_retry_at = timezone.now() + timedelta(seconds=lease_seconds)
-        outbox.save(update_fields=["attempts", "next_retry_at"])
+        outbox.next_retry_at = now + timedelta(seconds=lease_seconds)
+        outbox.save(update_fields=["status", "attempts", "next_retry_at"])
         event_type = outbox.event_type
         payload = outbox.payload
         attempts = outbox.attempts
@@ -216,6 +227,7 @@ def relay_outbox_event(outbox_id: str) -> dict:
                 event_type=outbox.event_type, status=OutboxStatus.DEAD_LETTER
             ).inc()
         else:
+            outbox.status = OutboxStatus.PENDING
             backoff_seconds = min(30 * (2 ** max(attempts - 1, 0)), 3600)
             outbox.next_retry_at = timezone.now() + timedelta(seconds=backoff_seconds)
         outbox.save(update_fields=["status", "last_error", "next_retry_at"])
@@ -224,21 +236,36 @@ def relay_outbox_event(outbox_id: str) -> dict:
 
 @shared_task(name="integrations.retry_failed_outbox_events")
 def retry_failed_outbox_events(batch_size: int = 50) -> dict:
-    """Celery Beat sweeper retrying failed outbox rows AND recovering orphaned attempts=0 rows."""
+    """Celery Beat sweeper retrying due rows, recovering orphaned attempts=0 rows, and expired PROCESSING leases."""
     now = timezone.now()
     orphan_age = int(getattr(settings, "OUTBOX_ORPHAN_AGE_SECONDS", 30))
     lease_seconds = int(getattr(settings, "OUTBOX_LEASE_SECONDS", 120))
     orphan_cutoff = now - timedelta(seconds=orphan_age)
 
-    due_filter = Q(
-        status=OutboxStatus.PENDING,
-        attempts__gt=0,
-        next_retry_at__isnull=False,
-        next_retry_at__lte=now,
-    ) | Q(
-        status=OutboxStatus.PENDING,
-        attempts=0,
-        created_at__lte=orphan_cutoff,
+    due_filter = (
+        Q(
+            status=OutboxStatus.PENDING,
+            attempts__gt=0,
+            next_retry_at__isnull=False,
+            next_retry_at__lte=now,
+        )
+        | Q(
+            status=OutboxStatus.PENDING,
+            attempts=0,
+            created_at__lte=orphan_cutoff,
+            next_retry_at__isnull=True,
+        )
+        | Q(
+            status=OutboxStatus.PENDING,
+            attempts=0,
+            created_at__lte=orphan_cutoff,
+            next_retry_at__lte=now,
+        )
+        | Q(
+            status=OutboxStatus.PROCESSING,
+            next_retry_at__isnull=False,
+            next_retry_at__lte=now,
+        )
     )
 
     with transaction.atomic():
@@ -250,11 +277,12 @@ def retry_failed_outbox_events(batch_size: int = 50) -> dict:
         claimed_ids = [str(ev.id) for ev in claimed_rows]
         if claimed_ids:
             OutboxEvent.objects.filter(pk__in=claimed_ids).update(
-                next_retry_at=now + timedelta(seconds=lease_seconds)
+                status=OutboxStatus.PENDING,
+                next_retry_at=now + timedelta(seconds=lease_seconds),
             )
         if not getattr(settings, "CELERY_TASK_ALWAYS_EAGER", False):
             for ev_id in claimed_ids:
-                transaction.on_commit(lambda eid=ev_id: relay_outbox_event.delay(eid))
+                transaction.on_commit(partial(relay_outbox_event.delay, ev_id))
 
     if not getattr(settings, "CELERY_TASK_ALWAYS_EAGER", False):
         return {

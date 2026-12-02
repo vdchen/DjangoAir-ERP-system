@@ -1,11 +1,12 @@
 from dataclasses import dataclass
 from decimal import Decimal
+from functools import partial
 
 from django.db import transaction
-from django.shortcuts import get_object_or_404
 
 from apps.accounts.models import CustomerProfile
 from apps.integrations.events import publish_domain_event
+from apps.integrations.exceptions import get_or_not_found
 from apps.notifications.tasks import send_flight_cancellation_email
 
 from .models import Flight, FlightStatus
@@ -36,7 +37,11 @@ def cancel_flight_and_refund(flight_pk) -> FlightCancellationResult:
     from apps.payments.models import PaymentStatus
 
     # Canonical lock hierarchy: Flight -> Booking (ORDER BY id) -> Ticket (ORDER BY id)
-    flight = get_object_or_404(Flight.objects.select_for_update(of=("self",)), pk=flight_pk)
+    flight = get_or_not_found(
+        Flight.objects.select_for_update(of=("self",)),
+        detail="Flight not found.",
+        pk=flight_pk,
+    )
     if flight.status == FlightStatus.CANCELLED:
         raise FlightAlreadyCancelledError("Flight is already cancelled.")
 
@@ -131,11 +136,12 @@ def cancel_flight_and_refund(flight_pk) -> FlightCancellationResult:
     # Enqueue Celery emails strictly after PostgreSQL transaction commits
     for recipient, fnum, bref, ref_amt in emails_to_send:
         transaction.on_commit(
-            lambda r=recipient, f=fnum, b=bref, a=ref_amt: send_flight_cancellation_email.delay(
-                recipient=r,
-                flight_number=f,
-                booking_reference=b,
-                refund_amount=a,
+            partial(
+                send_flight_cancellation_email.delay,
+                recipient=recipient,
+                flight_number=fnum,
+                booking_reference=bref,
+                refund_amount=ref_amt,
             )
         )
 

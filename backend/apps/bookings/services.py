@@ -1,16 +1,17 @@
 import logging
 from decimal import Decimal
+from functools import partial
 
 from django.core.cache import cache
 from django.db import IntegrityError, transaction
 from django.utils import timezone
-from rest_framework.exceptions import ValidationError
 
 from apps.accounts.models import CustomerProfile, User, UserRole
 from apps.fleet.models import AirplaneSeatConfig
 from apps.flights.models import Flight, FlightStatus, Option
 from apps.flights.seat_map import SeatHoldConflictError, verify_and_pick_seats
 from apps.integrations.events import publish_domain_event
+from apps.integrations.exceptions import DomainValidationError as ValidationError
 
 from .models import (
     AddedStage,
@@ -316,7 +317,7 @@ def create_booking(
                 )
 
     if release_keys:
-        transaction.on_commit(lambda keys=list(release_keys): _safe_delete_cache_keys(keys))
+        transaction.on_commit(partial(_safe_delete_cache_keys, list(release_keys)))
 
     booking.recalculate_totals()
 

@@ -118,9 +118,12 @@ class CopilotProposalListView(generics.ListAPIView):
             "new_booking__tickets__seat_type",
             "new_booking__tickets__ticket_options__option",
         )
-        if self.request.user.is_superuser or self.request.user.role == UserRole.SUPERVISOR:
+        user = self.request.user
+        if not user.is_authenticated:
+            return qs.none()
+        if user.is_superuser or user.role == UserRole.SUPERVISOR:
             return qs
-        return qs.filter(user=self.request.user)
+        return qs.filter(user=user)
 
 
 class CopilotProposalConfirmView(APIView):

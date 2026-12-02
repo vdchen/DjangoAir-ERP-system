@@ -1,5 +1,6 @@
 import uuid
 from decimal import Decimal
+from typing import ClassVar
 
 from django.contrib.auth.models import AbstractBaseUser, BaseUserManager, PermissionsMixin
 from django.db import models
@@ -21,15 +22,15 @@ STAFF_ROLE_RANK: dict[str, int] = {
 }
 
 
-class UserManager(BaseUserManager):
-    def create_user(self, email: str, password: str | None = None, **extra_fields):
+class UserManager(BaseUserManager["User"]):
+    def create_user(self, email: str, password: str | None = None, **extra_fields) -> "User":
         if not email:
             raise ValueError("Users must have an email address.")
         email = self.normalize_email(email)
         role = extra_fields.get("role", UserRole.CUSTOMER)
         if role in STAFF_ROLE_RANK:
             extra_fields.setdefault("is_staff", True)
-        user = self.model(email=email, **extra_fields)
+        user: User = self.model(email=email, **extra_fields)
         if password:
             user.set_password(password)
         else:
@@ -39,7 +40,7 @@ class UserManager(BaseUserManager):
             CustomerProfile.objects.get_or_create(user=user)
         return user
 
-    def create_superuser(self, email: str, password: str, **extra_fields):
+    def create_superuser(self, email: str, password: str, **extra_fields) -> "User":
         extra_fields.setdefault("role", UserRole.SUPERVISOR)
         extra_fields.setdefault("is_staff", True)
         extra_fields.setdefault("is_superuser", True)
@@ -61,10 +62,10 @@ class User(AbstractBaseUser, PermissionsMixin):
     is_staff = models.BooleanField(default=False)
     date_joined = models.DateTimeField(default=timezone.now)
 
-    objects = UserManager()
+    objects: ClassVar[UserManager] = UserManager()
 
     USERNAME_FIELD = "email"
-    REQUIRED_FIELDS: list[str] = []
+    REQUIRED_FIELDS: ClassVar[list[str]] = []
 
     class Meta:
         ordering = ["-date_joined"]

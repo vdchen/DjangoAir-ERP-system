@@ -2,16 +2,17 @@ import logging
 import secrets
 from dataclasses import dataclass
 from decimal import Decimal
+from functools import partial
+from http import HTTPStatus
 
 from django.db import IntegrityError, transaction
-from django.shortcuts import get_object_or_404
 from django.utils import timezone
-from rest_framework import status
 
 from apps.accounts.models import CustomerProfile, SocialAccount, User
 from apps.accounts.tokens import build_password_setup_token
 from apps.bookings.models import Booking, BookingStatus, TicketStatus
 from apps.integrations.events import publish_domain_event
+from apps.integrations.exceptions import DomainError, get_or_not_found
 from apps.integrations.metrics import PAYMENTS_TOTAL
 from apps.notifications.tasks import send_booking_confirmation_email
 
@@ -21,21 +22,19 @@ from .models import Payment, PaymentPurpose, PaymentStatus, generate_invoice_num
 logger = logging.getLogger(__name__)
 
 
-class PaymentProcessingError(Exception):
+class PaymentProcessingError(DomainError):
     """Domain error raised when a payment charge cannot be completed."""
 
     def __init__(
         self,
         detail: str,
         *,
-        status_code: int = status.HTTP_400_BAD_REQUEST,
+        status_code: int = int(HTTPStatus.BAD_REQUEST),
         payment: Payment | None = None,
         requires_action: bool = False,
         client_secret: str = "",
     ):
-        super().__init__(detail)
-        self.detail = detail
-        self.status_code = status_code
+        super().__init__(detail, status_code=status_code)
         self.payment = payment
         self.requires_action = requires_action
         self.client_secret = client_secret
@@ -48,7 +47,7 @@ class PaymentChargeResult:
     password_setup_emailed: bool = False
     success: bool = True
     error_detail: str = ""
-    status_code: int = status.HTTP_200_OK
+    status_code: int = int(HTTPStatus.OK)
     requires_action: bool = False
     client_secret: str = ""
 
@@ -59,6 +58,10 @@ class BalanceTopUpResult:
     transaction_id: str
     credited_amount: Decimal
     balance: Decimal
+
+
+def _inc_payment_metric(provider: str, payment_status: str) -> None:
+    PAYMENTS_TOTAL.labels(provider=provider, status=payment_status).inc()
 
 
 def _create_payment_with_retry(**kwargs) -> Payment:
@@ -78,7 +81,7 @@ def _create_payment_with_retry(**kwargs) -> Payment:
             continue
     raise PaymentProcessingError(
         "Unable to allocate unique invoice number. Please retry.",
-        status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+        status_code=int(HTTPStatus.SERVICE_UNAVAILABLE),
     )
 
 
@@ -118,20 +121,17 @@ def finalize_paid_booking(
     booking_id_str = str(booking.id)
     invoice_num = payment.invoice_number
     transaction.on_commit(
-        lambda b_id=booking_id_str, inv=invoice_num, uid=password_setup_uid, tok=password_setup_token: (
-            send_booking_confirmation_email.delay(
-                booking_id=b_id,
-                invoice_number=inv,
-                password_setup_uid=uid,
-                password_setup_token=tok,
-            )
+        partial(
+            send_booking_confirmation_email.delay,
+            booking_id=booking_id_str,
+            invoice_number=invoice_num,
+            password_setup_uid=password_setup_uid,
+            password_setup_token=password_setup_token,
         )
     )
 
     if record_metric:
-        prov = payment.provider
-        p_stat = payment.status
-        transaction.on_commit(lambda p=prov, s=p_stat: PAYMENTS_TOTAL.labels(provider=p, status=s).inc())
+        transaction.on_commit(partial(_inc_payment_metric, payment.provider, payment.status))
 
     reloaded = (
         Booking.objects.select_related("discount")
@@ -188,7 +188,7 @@ def create_stripe_payment_intent(
     if not isinstance(gateway, StripeGatewayProvider):
         raise PaymentProcessingError(
             "create-intent is only available when PAYMENT_PROVIDER=stripe.",
-            status_code=status.HTTP_400_BAD_REQUEST,
+            status_code=int(HTTPStatus.BAD_REQUEST),
         )
 
     booking: Booking | None = None
@@ -200,12 +200,12 @@ def create_stripe_payment_intent(
         if not authenticated_user or not authenticated_user.is_authenticated:
             raise PaymentProcessingError(
                 "Authentication is required for cabinet balance top-up.",
-                status_code=status.HTTP_401_UNAUTHORIZED,
+                status_code=int(HTTPStatus.UNAUTHORIZED),
             )
         if amount is None or amount <= Decimal("0.00") or amount > Decimal("10000.00"):
             raise PaymentProcessingError(
                 "Top-up amount must be between $1.00 and $10,000.00.",
-                status_code=status.HTTP_400_BAD_REQUEST,
+                status_code=int(HTTPStatus.BAD_REQUEST),
             )
         charge_amount = amount.quantize(Decimal("0.01"))
         target_user = authenticated_user
@@ -214,8 +214,9 @@ def create_stripe_payment_intent(
     else:
         if not booking_reference:
             raise PaymentProcessingError("booking_reference is required.")
-        booking = get_object_or_404(
+        booking = get_or_not_found(
             Booking.objects.select_related("user"),
+            detail="Booking not found.",
             booking_reference=booking_reference.strip().upper(),
         )
         if booking.status != BookingStatus.RESERVED:
@@ -239,7 +240,7 @@ def create_stripe_payment_intent(
     except Exception as exc:
         raise PaymentProcessingError(
             f"Unable to initialize Stripe PaymentIntent: {exc}",
-            status_code=status.HTTP_502_BAD_GATEWAY,
+            status_code=int(HTTPStatus.BAD_GATEWAY),
         ) from exc
 
     with transaction.atomic():
@@ -283,27 +284,28 @@ def charge_booking_payment(
 
     if payment_method == "BALANCE":
         with transaction.atomic():
-            booking = get_object_or_404(
+            booking = get_or_not_found(
                 Booking.objects.select_for_update(of=("self",)).select_related("user"),
+                detail="Booking not found.",
                 booking_reference=normalized_ref,
             )
             if booking.status == BookingStatus.PAID:
                 raise PaymentProcessingError(
-                    "Booking is already paid.", status_code=status.HTTP_400_BAD_REQUEST
+                    "Booking is already paid.", status_code=int(HTTPStatus.BAD_REQUEST)
                 )
             if booking.status == BookingStatus.CANCELLED:
                 raise PaymentProcessingError(
-                    "Cannot pay for a cancelled booking.", status_code=status.HTTP_400_BAD_REQUEST
+                    "Cannot pay for a cancelled booking.", status_code=int(HTTPStatus.BAD_REQUEST)
                 )
             if authenticated_user is None or not getattr(authenticated_user, "is_authenticated", False):
                 raise PaymentProcessingError(
                     "Authentication is required to pay with cabinet balance.",
-                    status_code=status.HTTP_401_UNAUTHORIZED,
+                    status_code=int(HTTPStatus.UNAUTHORIZED),
                 )
             if booking.user_id != authenticated_user.id:
                 raise PaymentProcessingError(
                     "You can only use cabinet balance to pay for your own booking.",
-                    status_code=status.HTTP_403_FORBIDDEN,
+                    status_code=int(HTTPStatus.FORBIDDEN),
                 )
             profile, _ = CustomerProfile.objects.get_or_create(user=booking.user)
             try:
@@ -311,7 +313,7 @@ def charge_booking_payment(
             except ValueError as exc:
                 PAYMENTS_TOTAL.labels(provider="cabinet_balance", status="FAILED").inc()
                 raise PaymentProcessingError(
-                    str(exc), status_code=status.HTTP_402_PAYMENT_REQUIRED
+                    str(exc), status_code=int(HTTPStatus.PAYMENT_REQUIRED)
                 ) from exc
 
             payment = _create_payment_with_retry(
@@ -335,17 +337,18 @@ def charge_booking_payment(
     # --- CARD / STRIPE 3-PHASE LOCK-FREE FLOW ---
     # Phase 1: Short atomic transaction to validate booking & create/locate PENDING Payment row
     with transaction.atomic():
-        booking = get_object_or_404(
+        booking = get_or_not_found(
             Booking.objects.select_for_update(of=("self",)).select_related("user"),
+            detail="Booking not found.",
             booking_reference=normalized_ref,
         )
         if booking.status == BookingStatus.PAID:
             raise PaymentProcessingError(
-                "Booking is already paid.", status_code=status.HTTP_400_BAD_REQUEST
+                "Booking is already paid.", status_code=int(HTTPStatus.BAD_REQUEST)
             )
         if booking.status == BookingStatus.CANCELLED:
             raise PaymentProcessingError(
-                "Cannot pay for a cancelled booking.", status_code=status.HTTP_400_BAD_REQUEST
+                "Cannot pay for a cancelled booking.", status_code=int(HTTPStatus.BAD_REQUEST)
             )
         charge_amount = booking.total_amount
         booking_id = booking.id
@@ -410,17 +413,13 @@ def charge_booking_payment(
                         "failure_reason",
                     ]
                 )
-            transaction.on_commit(
-                lambda p=result.provider, s=payment.status: PAYMENTS_TOTAL.labels(
-                    provider=p, status=s
-                ).inc()
-            )
+            transaction.on_commit(partial(_inc_payment_metric, result.provider, payment.status))
             return PaymentChargeResult(
                 booking=booking,
                 payment=payment,
                 success=False,
                 error_detail=result.failure_reason,
-                status_code=status.HTTP_402_PAYMENT_REQUIRED,
+                status_code=int(HTTPStatus.PAYMENT_REQUIRED),
                 requires_action=result.requires_action,
                 client_secret=result.client_secret,
             )
@@ -452,7 +451,7 @@ def charge_booking_payment(
             )
             raise PaymentProcessingError(
                 "Booking expired while payment was processing; the full amount was credited to your Personal Cabinet balance.",
-                status_code=status.HTTP_409_CONFLICT,
+                status_code=int(HTTPStatus.CONFLICT),
                 payment=payment,
             )
 
@@ -502,7 +501,7 @@ def top_up_customer_balance(
     if amount <= Decimal("0.00") or amount > Decimal("10000.00"):
         raise PaymentProcessingError(
             "Top-up amount must be between $1.00 and $10,000.00.",
-            status_code=status.HTTP_400_BAD_REQUEST,
+            status_code=int(HTTPStatus.BAD_REQUEST),
         )
 
     gateway = provider or get_payment_provider()
@@ -519,7 +518,7 @@ def top_up_customer_balance(
     if not result.success:
         raise PaymentProcessingError(
             result.failure_reason,
-            status_code=status.HTTP_402_PAYMENT_REQUIRED,
+            status_code=int(HTTPStatus.PAYMENT_REQUIRED),
             requires_action=result.requires_action,
             client_secret=result.client_secret,
         )
@@ -558,9 +557,7 @@ def top_up_customer_balance(
             )
         profile, _ = CustomerProfile.objects.get_or_create(user=user)
         new_balance = profile.credit(amount)
-        transaction.on_commit(
-            lambda p=result.provider: PAYMENTS_TOTAL.labels(provider=p, status="SUCCEEDED").inc()
-        )
+        transaction.on_commit(partial(_inc_payment_metric, result.provider, "SUCCEEDED"))
 
     return BalanceTopUpResult(
         payment=payment,
@@ -645,9 +642,7 @@ def handle_stripe_webhook_event(event: dict) -> dict:
             payment.save(update_fields=["status", "paid_at", "failure_reason"])
             profile, _ = CustomerProfile.objects.get_or_create(user=payment.user)
             profile.credit(payment.amount)
-            transaction.on_commit(
-                lambda: PAYMENTS_TOTAL.labels(provider="stripe", status="SUCCEEDED").inc()
-            )
+            transaction.on_commit(partial(_inc_payment_metric, "stripe", "SUCCEEDED"))
             return {"handled": True, "status": PaymentStatus.SUCCEEDED, "transaction_id": intent_id}
 
         if locked_booking is not None and locked_booking.status == BookingStatus.CANCELLED:
@@ -680,9 +675,7 @@ def handle_stripe_webhook_event(event: dict) -> dict:
         if locked_booking is not None and locked_booking.status == BookingStatus.RESERVED:
             finalize_paid_booking(locked_booking, payment)
         else:
-            transaction.on_commit(
-                lambda: PAYMENTS_TOTAL.labels(provider="stripe", status="SUCCEEDED").inc()
-            )
+            transaction.on_commit(partial(_inc_payment_metric, "stripe", "SUCCEEDED"))
         return {"handled": True, "status": PaymentStatus.SUCCEEDED, "transaction_id": intent_id}
 
     if event_type == "payment_intent.payment_failed":
@@ -700,9 +693,7 @@ def handle_stripe_webhook_event(event: dict) -> dict:
         payment.status = PaymentStatus.FAILED
         payment.failure_reason = str(last_err)[:255]
         payment.save(update_fields=["status", "failure_reason"])
-        transaction.on_commit(
-            lambda: PAYMENTS_TOTAL.labels(provider="stripe", status="FAILED").inc()
-        )
+        transaction.on_commit(partial(_inc_payment_metric, "stripe", "FAILED"))
         return {"handled": True, "status": PaymentStatus.FAILED, "transaction_id": intent_id}
 
     return {"handled": False, "reason": "ignored_event_type", "event_type": event_type}

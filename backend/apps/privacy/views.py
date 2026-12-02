@@ -132,6 +132,9 @@ class DataSubjectRequestListView(generics.ListAPIView):
 
     def get_queryset(self):
         qs = DataSubjectRequest.objects.all()
-        if self.request.user.is_superuser or self.request.user.role == UserRole.SUPERVISOR:
+        user = self.request.user
+        if not user.is_authenticated:
+            return qs.none()
+        if user.is_superuser or user.role == UserRole.SUPERVISOR:
             return qs
-        return qs.filter(user=self.request.user)
+        return qs.filter(user=user)

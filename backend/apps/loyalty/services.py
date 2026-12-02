@@ -1,10 +1,10 @@
 from decimal import Decimal
 
 from django.db import transaction
-from rest_framework.exceptions import ValidationError
 
 from apps.accounts.models import CustomerProfile, User
 from apps.bookings.models import Booking
+from apps.integrations.exceptions import DomainValidationError as ValidationError
 
 from .models import (
     MAX_REDEMPTION_SUBTOTAL_RATIO,

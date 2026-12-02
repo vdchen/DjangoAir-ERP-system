@@ -5,20 +5,20 @@ import secrets
 import time
 from datetime import timedelta
 from decimal import Decimal, InvalidOperation
+from http import HTTPStatus
 
 import requests
 from django.conf import settings
 from django.db import transaction
-from django.shortcuts import get_object_or_404
 from django.utils import timezone
 from pydantic import ValidationError
-from rest_framework import status
 
 from apps.accounts.models import CustomerProfile, User
 from apps.bookings.models import Booking, Ticket, TicketStatus
 from apps.bookings.services import create_booking
 from apps.flights.models import Flight, FlightStatus
 from apps.integrations.events import publish_domain_event
+from apps.integrations.exceptions import DomainError, DomainNotFoundError, get_or_not_found
 from apps.payments.models import Payment, PaymentPurpose, PaymentStatus, generate_invoice_number
 from apps.payments.services import finalize_paid_booking
 
@@ -128,11 +128,9 @@ _FLIGHT_NUMBER_RE = re.compile(r"\bDA\d+(?:-[A-Z0-9]+)?\b")
 _USD_AMOUNT_RE = re.compile(r"\$\s?(\d[\d,]*(?:\.\d{1,2})?)")
 
 
-class CopilotActionError(Exception):
-    def __init__(self, detail: str, *, status_code: int = status.HTTP_400_BAD_REQUEST):
-        super().__init__(detail)
-        self.detail = detail
-        self.status_code = status_code
+class CopilotActionError(DomainError):
+    def __init__(self, detail: str, *, status_code: int = int(HTTPStatus.BAD_REQUEST)):
+        super().__init__(detail, status_code=status_code)
 
 
 def get_active_copilot_provider() -> str:
@@ -241,7 +239,7 @@ def validate_response_grounding(
 ) -> GroundingAuditResult:
     """Verify every flight number, USD amount, and policy clause is grounded in server-verified tool outputs."""
     allowed_flights: set[str] = set()
-    allowed_amounts: set[str] = {"0.00"}
+    allowed_amounts: set[str] = set()
     allowed_sections: set[str] = set()
 
     for ticket in tickets_seen:
@@ -269,6 +267,15 @@ def validate_response_grounding(
             norm = _normalize_usd(match)
             if norm:
                 allowed_amounts.add(norm)
+
+    if has_proposal and alternatives_seen:
+        alt_diffs = {
+            _normalize_usd(str(a["fare_difference"]))
+            for a in alternatives_seen
+            if a.get("fare_difference") is not None
+        }
+        if "0.00" not in alt_diffs:
+            allowed_amounts.discard("0.00")
 
     mentioned_flights = {
         f.upper()
@@ -350,6 +357,7 @@ def _run_openai_tool_loop(
         if remaining <= 1.0:
             raise requests.Timeout("Copilot LLM wall-clock budget exceeded.")
 
+        req_timeout = min(10.0, remaining)
         resp = requests.post(
             "https://api.openai.com/v1/chat/completions",
             headers={
@@ -367,7 +375,7 @@ def _run_openai_tool_loop(
                 },
                 "temperature": 0.2,
             },
-            timeout=min(10.0, remaining),
+            timeout=req_timeout,
         )
         resp.raise_for_status()
         choice = resp.json()["choices"][0]["message"]
@@ -420,6 +428,7 @@ def _run_gemini_with_grounding(
     if remaining <= 1.0:
         raise requests.Timeout("Copilot LLM wall-clock budget exceeded.")
 
+    req_timeout = min(10.0, remaining)
     resp = requests.post(
         url,
         headers={
@@ -430,7 +439,7 @@ def _run_gemini_with_grounding(
             "contents": [{"parts": [{"text": prompt}]}],
             "generationConfig": {"responseMimeType": "application/json", "temperature": 0.2},
         },
-        timeout=min(10.0, remaining),
+        timeout=req_timeout,
     )
     resp.raise_for_status()
     candidates = resp.json().get("candidates") or []
@@ -795,7 +804,7 @@ def confirm_rebooking_proposal(*, proposal_id, actor: User) -> RebookingProposal
         .first()
     )
     if meta is None:
-        get_object_or_404(RebookingProposal, pk=proposal_id)
+        raise DomainNotFoundError("Rebooking proposal not found.")
 
     # Canonical lock hierarchy: Flight -> Booking -> Ticket -> RebookingProposal (all with of=("self",))
     proposed_flight = Flight.objects.select_for_update(of=("self",)).get(
@@ -817,13 +826,13 @@ def confirm_rebooking_proposal(*, proposal_id, actor: User) -> RebookingProposal
     if proposal.user_id != actor.id and not is_supervisor_user(actor):
         raise CopilotActionError(
             "You do not have permission to confirm this rebooking proposal.",
-            status_code=status.HTTP_403_FORBIDDEN,
+            status_code=int(HTTPStatus.FORBIDDEN),
         )
 
     if proposal.status != ProposalStatus.PENDING_CONFIRMATION:
         raise CopilotActionError(
             f"Proposal is already {proposal.status}.",
-            status_code=status.HTTP_400_BAD_REQUEST,
+            status_code=int(HTTPStatus.BAD_REQUEST),
         )
 
     if proposal.is_expired:
@@ -831,19 +840,19 @@ def confirm_rebooking_proposal(*, proposal_id, actor: User) -> RebookingProposal
         proposal.save(update_fields=["status"])
         raise CopilotActionError(
             "This rebooking proposal has expired. Please request a fresh option.",
-            status_code=status.HTTP_400_BAD_REQUEST,
+            status_code=int(HTTPStatus.BAD_REQUEST),
         )
 
     if proposed_flight.status != FlightStatus.SCHEDULED:
         raise CopilotActionError(
             "The proposed alternative flight is no longer scheduled.",
-            status_code=status.HTTP_400_BAD_REQUEST,
+            status_code=int(HTTPStatus.BAD_REQUEST),
         )
 
     # C-1: Re-validate paid/disrupted eligibility & single-use rebooking under lock
     eligible, is_involuntary, reason = classify_ticket_rebooking_eligibility(original_ticket)
     if not eligible:
-        raise CopilotActionError(reason, status_code=status.HTTP_400_BAD_REQUEST)
+        raise CopilotActionError(reason, status_code=int(HTTPStatus.BAD_REQUEST))
 
     # C-2: Re-verify same-route, same-cabin invariant and recompute fares server-side
     if (
@@ -852,12 +861,12 @@ def confirm_rebooking_proposal(*, proposal_id, actor: User) -> RebookingProposal
     ):
         raise CopilotActionError(
             "Rebooking proposals must match the original ticket's origin and destination.",
-            status_code=status.HTTP_400_BAD_REQUEST,
+            status_code=int(HTTPStatus.BAD_REQUEST),
         )
     if proposal.proposed_seat_type_id != original_ticket.seat_type_id:
         raise CopilotActionError(
             "Rebooking proposals must preserve the original cabin class.",
-            status_code=status.HTTP_400_BAD_REQUEST,
+            status_code=int(HTTPStatus.BAD_REQUEST),
         )
 
     new_fare = (proposed_flight.base_price * proposal.proposed_seat_type.price_multiplier).quantize(
@@ -884,7 +893,7 @@ def confirm_rebooking_proposal(*, proposal_id, actor: User) -> RebookingProposal
             profile.debit(amount_to_debit)
         except ValueError as exc:
             raise CopilotActionError(
-                str(exc), status_code=status.HTTP_402_PAYMENT_REQUIRED
+                str(exc), status_code=int(HTTPStatus.PAYMENT_REQUIRED)
             ) from exc
 
     orig_passenger = original_ticket.passenger
@@ -957,19 +966,20 @@ def confirm_rebooking_proposal(*, proposal_id, actor: User) -> RebookingProposal
 
 @transaction.atomic
 def reject_rebooking_proposal(*, proposal_id, actor: User) -> RebookingProposal:
-    proposal = get_object_or_404(
+    proposal = get_or_not_found(
         RebookingProposal.objects.select_for_update(of=("self",)),
+        detail="Rebooking proposal not found.",
         pk=proposal_id,
     )
     if proposal.user_id != actor.id and not is_supervisor_user(actor):
         raise CopilotActionError(
             "You do not have permission to reject this rebooking proposal.",
-            status_code=status.HTTP_403_FORBIDDEN,
+            status_code=int(HTTPStatus.FORBIDDEN),
         )
     if proposal.status != ProposalStatus.PENDING_CONFIRMATION:
         raise CopilotActionError(
             f"Proposal is already {proposal.status}.",
-            status_code=status.HTTP_400_BAD_REQUEST,
+            status_code=int(HTTPStatus.BAD_REQUEST),
         )
     proposal.status = ProposalStatus.REJECTED
     proposal.save(update_fields=["status"])

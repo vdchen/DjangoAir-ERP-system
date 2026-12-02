@@ -57,6 +57,7 @@ class WebhookDelivery(models.Model):
 
 class OutboxStatus(models.TextChoices):
     PENDING = "PENDING", "Pending"
+    PROCESSING = "PROCESSING", "Processing"
     PUBLISHED = "PUBLISHED", "Published"
     DEAD_LETTER = "DEAD_LETTER", "Dead Letter"
 

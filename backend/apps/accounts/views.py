@@ -51,7 +51,7 @@ class LoginView(APIView):
 class ThrottledTokenRefreshView(TokenRefreshView):
     """Rate-limited JWT refresh endpoint with rotating + blacklisted refresh tokens."""
 
-    permission_classes = [AllowAny]
+    permission_classes = (AllowAny,)  # type: ignore[assignment]
     throttle_scope = "auth"
 
 

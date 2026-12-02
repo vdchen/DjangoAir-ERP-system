@@ -10,10 +10,10 @@ if ASYNC_MODE == "gevent":
 
     monkey.patch_all()
 
-import jwt
-import redis
-from flask import Flask, jsonify, render_template, request
-from flask_socketio import SocketIO, emit, join_room, leave_room
+import jwt  # noqa: E402
+import redis  # noqa: E402
+from flask import Flask, jsonify, render_template, request  # noqa: E402
+from flask_socketio import SocketIO, emit, join_room, leave_room  # noqa: E402
 
 logging.basicConfig(level=logging.INFO)
 logger = logging.getLogger("mobile_ws")

@@ -1,17 +1,18 @@
 import json
 from datetime import timedelta
+from http import HTTPStatus
 from typing import Any
 
 from django.db import transaction
 from django.db.models import Q
 from django.utils import timezone
-from rest_framework import status
 
 from apps.accounts.models import CustomerProfile, SocialAccount, User, UserRole
 from apps.accounts.tokens import blacklist_all_user_tokens
 from apps.bookings.models import Booking, Passenger
 from apps.copilot.models import RebookingProposal
 from apps.integrations.events import publish_domain_event
+from apps.integrations.exceptions import DomainError
 from apps.integrations.metrics import GDPR_REQUESTS_TOTAL
 from apps.integrations.models import IdempotencyRecord, OutboxEvent, WebhookDelivery
 from apps.loyalty.models import LoyaltyAccount, MilesTransaction
@@ -51,11 +52,9 @@ _PII_PAYLOAD_KEYS = frozenset(
 )
 
 
-class PrivacyActionError(Exception):
-    def __init__(self, detail: str, *, status_code: int = status.HTTP_400_BAD_REQUEST):
-        super().__init__(detail)
-        self.detail = detail
-        self.status_code = status_code
+class PrivacyActionError(DomainError):
+    def __init__(self, detail: str, *, status_code: int = int(HTTPStatus.BAD_REQUEST)):
+        super().__init__(detail, status_code=status_code)
 
 
 def _redact_payload_for_erasure(value: Any, needles: set[str], anon_email: str) -> Any:
@@ -352,13 +351,13 @@ def erase_user_personal_data(*, user: User, confirm_email: str) -> DataSubjectRe
     if user.is_superuser or user.is_staff or user.role != UserRole.CUSTOMER:
         raise PrivacyActionError(
             "Staff and superuser accounts cannot be self-erased via the customer GDPR endpoint.",
-            status_code=status.HTTP_403_FORBIDDEN,
+            status_code=int(HTTPStatus.FORBIDDEN),
         )
 
     if confirm_email.strip().lower() != user.email.strip().lower():
         raise PrivacyActionError(
             "Confirmation email does not match your account email.",
-            status_code=status.HTTP_400_BAD_REQUEST,
+            status_code=int(HTTPStatus.BAD_REQUEST),
         )
 
     original_email = user.email.strip().lower()
