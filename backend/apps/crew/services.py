@@ -42,10 +42,12 @@ def assign_crew_to_flight(
 ) -> FlightCrewAssignment:
     """Assign a CrewMember to a Flight after validating status, aircraft type rating, and rest hours."""
     flight = get_object_or_404(
-        Flight.objects.select_for_update().select_related("airplane", "origin", "destination"),
+        Flight.objects.select_for_update(of=("self",)).select_related("airplane", "origin", "destination"),
         pk=flight_id,
     )
-    crew_member = get_object_or_404(CrewMember.objects.select_for_update(), pk=crew_member_id)
+    crew_member = get_object_or_404(
+        CrewMember.objects.select_for_update(of=("self",)), pk=crew_member_id
+    )
 
     if flight.status in (FlightStatus.CANCELLED, FlightStatus.DEPARTED):
         raise CrewSchedulingError(

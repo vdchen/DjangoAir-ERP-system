@@ -13,7 +13,9 @@ from .models import Booking, BookingStatus, TicketStatus
 
 @shared_task(name="bookings.expire_unpaid_bookings")
 def expire_unpaid_bookings(ttl_minutes: int | None = None) -> dict:
-    """Celery Beat task auto-expiring unpaid RESERVED bookings older than 15 minutes to release seats."""
+    """Celery Beat task auto-expiring unpaid RESERVED bookings older than 15 minutes and refunding redeemed miles."""
+    from apps.loyalty.services import refund_redeemed_miles_for_booking
+
     effective_ttl = (
         ttl_minutes
         if ttl_minutes is not None
@@ -21,12 +23,13 @@ def expire_unpaid_bookings(ttl_minutes: int | None = None) -> dict:
     )
     cutoff = timezone.now() - timedelta(minutes=effective_ttl)
     expired_refs: list[str] = []
+    miles_refunded_total = 0
 
     with transaction.atomic():
         stale_bookings = list(
-            Booking.objects.select_for_update(skip_locked=True)
+            Booking.objects.select_for_update(of=("self",), skip_locked=True)
             .filter(status=BookingStatus.RESERVED, created_at__lt=cutoff)
-            .order_by("created_at")
+            .order_by("id")
         )
         for booking in stale_bookings:
             booking.status = BookingStatus.CANCELLED
@@ -34,6 +37,8 @@ def expire_unpaid_bookings(ttl_minutes: int | None = None) -> dict:
             booking.tickets.exclude(status=TicketStatus.CANCELLED).update(
                 status=TicketStatus.CANCELLED
             )
+            if booking.miles_redeemed > 0:
+                miles_refunded_total += refund_redeemed_miles_for_booking(booking)
             expired_refs.append(booking.booking_reference)
             BOOKINGS_EXPIRED_TOTAL.inc()
             publish_domain_event(
@@ -44,4 +49,8 @@ def expire_unpaid_bookings(ttl_minutes: int | None = None) -> dict:
                 },
             )
 
-    return {"expired_count": len(expired_refs), "booking_references": expired_refs}
+    return {
+        "expired_count": len(expired_refs),
+        "booking_references": expired_refs,
+        "miles_refunded": miles_refunded_total,
+    }

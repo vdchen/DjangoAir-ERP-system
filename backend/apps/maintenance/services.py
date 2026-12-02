@@ -74,9 +74,17 @@ def create_maintenance_log(
 
 @transaction.atomic
 def complete_maintenance_log(*, log_id) -> MaintenanceLog:
-    """Complete a MaintenanceLog and restore aircraft to ACTIVE once no open logs remain."""
+    """Complete a MaintenanceLog and restore aircraft to ACTIVE following canonical Airplane -> MaintenanceLog lock order."""
+    airplane_id = (
+        MaintenanceLog.objects.filter(pk=log_id).values_list("airplane_id", flat=True).first()
+    )
+    if airplane_id is None:
+        get_object_or_404(MaintenanceLog, pk=log_id)
+
+    # Canonical lock order: Airplane -> MaintenanceLog (prevents deadlock with create_maintenance_log)
+    airplane = get_object_or_404(Airplane.objects.select_for_update(of=("self",)), pk=airplane_id)
     log = get_object_or_404(
-        MaintenanceLog.objects.select_for_update().select_related("airplane"),
+        MaintenanceLog.objects.select_for_update(of=("self",)),
         pk=log_id,
     )
     if log.status == MaintenanceStatus.COMPLETED:
@@ -86,7 +94,6 @@ def complete_maintenance_log(*, log_id) -> MaintenanceLog:
     log.completed_at = timezone.now()
     log.save(update_fields=["status", "completed_at"])
 
-    airplane = Airplane.objects.select_for_update().get(pk=log.airplane_id)
     prev_status = airplane.operational_status
     new_status = _sync_airplane_status_from_open_logs(airplane)
     if prev_status != AirplaneOperationalStatus.ACTIVE and new_status == AirplaneOperationalStatus.ACTIVE:

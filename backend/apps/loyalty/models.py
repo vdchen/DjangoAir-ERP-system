@@ -83,6 +83,8 @@ class MilesTransactionType(models.TextChoices):
     ACCRUAL = "ACCRUAL", "Flight Accrual"
     REDEMPTION = "REDEMPTION", "Booking Redemption"
     BONUS = "BONUS", "Tier / Promotional Bonus"
+    REFUND = "REFUND", "Booking Expiry / Cancellation Refund"
+    REVERSAL = "REVERSAL", "Flight Cancellation Accrual Reversal"
 
 
 class MilesTransaction(models.Model):

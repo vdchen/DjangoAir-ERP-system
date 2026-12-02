@@ -11,6 +11,8 @@ from apps.payments.models import Payment, PaymentStatus
 
 from .models import Flight, FlightStatus
 
+PAID_TICKET_STATUSES = (TicketStatus.PAID, TicketStatus.CHECKED_IN, TicketStatus.BOARDED)
+
 
 def compute_supervisor_analytics(*, days: int = 30) -> dict:
     """Compute Supervisor KPI, revenue per route, load factor, luggage/ancillary, and fleet ops metrics."""
@@ -31,21 +33,25 @@ def compute_supervisor_analytics(*, days: int = 30) -> dict:
         round((cancelled_bookings / total_bookings) * 100.0, 2) if total_bookings else 0.0
     )
 
-    # 2. Payment revenue metrics
+    # 2. Payment revenue metrics (gross = SUCCEEDED + REFUNDED so net = gross - refunded = SUCCEEDED)
     payments_qs = Payment.objects.filter(created_at__gte=since)
     pay_agg = payments_qs.aggregate(
-        gross=Sum("amount", filter=Q(status=PaymentStatus.SUCCEEDED)),
+        gross=Sum(
+            "amount",
+            filter=Q(status__in=[PaymentStatus.SUCCEEDED, PaymentStatus.REFUNDED]),
+        ),
         refunded=Sum("amount", filter=Q(status=PaymentStatus.REFUNDED)),
     )
     gross_revenue = (pay_agg["gross"] or Decimal("0.00")).quantize(Decimal("0.01"))
     refunded_amount = (pay_agg["refunded"] or Decimal("0.00")).quantize(Decimal("0.01"))
     net_revenue = max(gross_revenue - refunded_amount, Decimal("0.00")).quantize(Decimal("0.01"))
 
-    # 3. Luggage fees & ancillary option breakdown
-    active_tickets_qs = Ticket.objects.filter(booking__created_at__gte=since).exclude(
-        status=TicketStatus.CANCELLED
+    # 3. Luggage fees & ancillary option breakdown (paid/checked-in/boarded tickets only, never unpaid RESERVED)
+    paid_tickets_qs = Ticket.objects.filter(
+        booking__created_at__gte=since,
+        status__in=PAID_TICKET_STATUSES,
     )
-    ticket_agg = active_tickets_qs.aggregate(
+    ticket_agg = paid_tickets_qs.aggregate(
         luggage_fees=Sum("luggage_fee"),
         options_total=Sum("options_total"),
     )
@@ -55,8 +61,10 @@ def compute_supervisor_analytics(*, days: int = 30) -> dict:
     )
 
     cat_rows = (
-        TicketOption.objects.filter(ticket__booking__created_at__gte=since)
-        .exclude(ticket__status=TicketStatus.CANCELLED)
+        TicketOption.objects.filter(
+            ticket__booking__created_at__gte=since,
+            ticket__status__in=PAID_TICKET_STATUSES,
+        )
         .values("option__category")
         .annotate(
             revenue=Sum(F("unit_price") * F("quantity")),
@@ -73,8 +81,10 @@ def compute_supervisor_analytics(*, days: int = 30) -> dict:
         for row in cat_rows
     ]
 
-    # 4. Per-route load factor & revenue (SQL group-by, zero N+1)
-    flights_qs = Flight.objects.exclude(status=FlightStatus.CANCELLED)
+    # 4. Per-route load factor & revenue filtered by window_days (SQL group-by, zero N+1)
+    flights_qs = Flight.objects.filter(departure_time__gte=since).exclude(
+        status=FlightStatus.CANCELLED
+    )
     route_flight_rows = (
         flights_qs.values("origin__code", "destination__code")
         .annotate(
@@ -84,7 +94,11 @@ def compute_supervisor_analytics(*, days: int = 30) -> dict:
         .order_by("origin__code", "destination__code")
     )
     route_ticket_rows = (
-        Ticket.objects.exclude(status=TicketStatus.CANCELLED)
+        Ticket.objects.filter(
+            flight__departure_time__gte=since,
+            booking__created_at__gte=since,
+            status__in=PAID_TICKET_STATUSES,
+        )
         .values("flight__origin__code", "flight__destination__code")
         .annotate(
             seats_sold=Count("id"),

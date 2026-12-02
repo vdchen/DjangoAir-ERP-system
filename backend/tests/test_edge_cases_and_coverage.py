@@ -243,9 +243,11 @@ def test_booking_payment_checkin_gate_negative_guards(api_client, auth_client, u
     )
     assert b_resp.status_code == 201
     ref = b_resp.data["booking_reference"]
+    access_token = b_resp.data["access_token"]
     ticket_code = b_resp.data["tickets"][0]["ticket_code"]
 
-    detail = api_client.get(f"/api/v1/bookings/{ref}/")
+    assert api_client.get(f"/api/v1/bookings/{ref}/").status_code == 401
+    detail = api_client.get(f"/api/v1/bookings/{ref}/?access_token={access_token}")
     assert detail.status_code == 200
     assert detail.data["booking_reference"] == ref
 

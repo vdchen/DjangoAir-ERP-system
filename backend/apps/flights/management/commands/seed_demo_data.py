@@ -213,7 +213,7 @@ class Command(BaseCommand):
                 passenger=p_alice,
                 seat_type=seat_types["ECO"],
                 ticket_code="DA-ALICE101",
-                seat_number="E1A",
+                seat_number="10A",
                 base_fare=Decimal("420.00"),
                 status=TicketStatus.PAID,
             )
@@ -241,7 +241,7 @@ class Command(BaseCommand):
                 passenger=p_alice,
                 seat_type=seat_types["ECO"],
                 ticket_code="DA-ALICE099",
-                seat_number="E2B",
+                seat_number="6A",
                 base_fare=Decimal("180.00"),
                 status=TicketStatus.BOARDED,
                 checked_in_at=now - timedelta(days=14, hours=2),

@@ -182,6 +182,10 @@ def generate_invoice_pdf(payment) -> bytes:
     y -= 6 * mm
     c.drawRightString(160 * mm, y, "Discount:")
     c.drawRightString(190 * mm, y, f"-${booking.discount_amount}")
+    if booking.miles_redeemed or booking.miles_discount_amount:
+        y -= 6 * mm
+        c.drawRightString(160 * mm, y, f"Loyalty Miles ({booking.miles_redeemed:,} mi):")
+        c.drawRightString(190 * mm, y, f"-${booking.miles_discount_amount}")
     y -= 8 * mm
     c.setFillColor(navy)
     c.setFont("Helvetica-Bold", 13)

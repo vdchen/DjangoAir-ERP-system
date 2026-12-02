@@ -11,11 +11,13 @@ from apps.flights.models import Flight, Option
 
 
 def generate_booking_reference() -> str:
-    return f"BK-{secrets.token_hex(3).upper()}"
+    """Generate a 48-bit random booking reference (15 chars, fits max_length=20)."""
+    return f"BK-{secrets.token_hex(6).upper()}"
 
 
 def generate_ticket_code() -> str:
-    return f"DA-{secrets.token_hex(4).upper()}"
+    """Generate a 48-bit random ticket code (15 chars, fits max_length=24)."""
+    return f"DA-{secrets.token_hex(6).upper()}"
 
 
 class DiscountType(models.TextChoices):
@@ -38,6 +40,11 @@ class Discount(models.Model):
     class Meta:
         ordering = ["code"]
 
+    def save(self, *args, **kwargs):
+        if self.code:
+            self.code = self.code.strip().upper()
+        super().save(*args, **kwargs)
+
     def __str__(self) -> str:
         return f"{self.code} ({self.discount_type}: {self.value})"
 
@@ -51,9 +58,9 @@ class Discount(models.Model):
             return False
         return True
 
-    def calculate_discount(self, subtotal: Decimal) -> Decimal:
+    def calculate_discount(self, subtotal: Decimal, *, ignore_expiry: bool = False) -> Decimal:
         subtotal = Decimal(subtotal)
-        if not self.is_valid_now() or subtotal <= 0:
+        if subtotal <= 0 or (not ignore_expiry and not self.is_valid_now()):
             return Decimal("0.00")
         if self.discount_type == DiscountType.PERCENT:
             amt = (subtotal * self.value / Decimal("100")).quantize(Decimal("0.01"))
@@ -98,13 +105,20 @@ class Booking(models.Model):
     def __str__(self) -> str:
         return f"{self.booking_reference} ({self.status})"
 
-    def recalculate_totals(self) -> None:
+    def recalculate_totals(self, *, freeze_discount: bool = False) -> None:
         subtotal = Decimal("0.00")
         for ticket in self.tickets.exclude(status=TicketStatus.CANCELLED):
             subtotal += ticket.base_fare + ticket.options_total + ticket.luggage_fee
-        discount_amt = (
-            self.discount.calculate_discount(subtotal) if self.discount else Decimal("0.00")
-        )
+        if freeze_discount or (self.status == BookingStatus.PAID and self.discount_amount > 0):
+            # Never wipe an already-applied promo code when recalculating after check-in extras
+            discount_amt = min(
+                Decimal(self.discount_amount or Decimal("0.00")).quantize(Decimal("0.01")),
+                subtotal,
+            )
+        else:
+            discount_amt = (
+                self.discount.calculate_discount(subtotal) if self.discount else Decimal("0.00")
+            )
         miles_amt = Decimal(self.miles_discount_amount or Decimal("0.00")).quantize(Decimal("0.01"))
         self.subtotal_amount = subtotal.quantize(Decimal("0.01"))
         self.discount_amount = discount_amt.quantize(Decimal("0.01"))
