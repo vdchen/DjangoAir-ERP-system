@@ -7,7 +7,7 @@
           Booking <span class="da-route-code">{{ confirmedResult.booking.booking_reference }}</span>
         </h1>
         <p class="text-muted mb-0">
-          Tickets, itemized bill (<strong>{{ confirmedResult.payment.invoice_number }}</strong>), and your Personal Cabinet credentials have been emailed to
+          Tickets, itemized bill (<strong>{{ confirmedResult.payment.invoice_number }}</strong>), and your Personal Cabinet access details have been emailed to
           <strong>{{ confirmedResult.booking.contact_email }}</strong>.
         </p>
       </div>
@@ -47,7 +47,7 @@
       <strong class="fs-6">Total Paid: ${{ confirmedResult.payment.amount }}</strong>
       <a
         id="download-invoice-pdf-btn"
-        :href="`/api/v1/payments/${confirmedResult.payment.id}/invoice.pdf`"
+        :href="invoicePdfUrl"
         target="_blank"
         rel="noopener"
         class="btn btn-outline-primary btn-sm fw-semibold"
@@ -69,5 +69,16 @@ export default {
     confirmedResult: { type: Object, required: true },
   },
   emits: ["open-cabinet", "reset"],
+  computed: {
+    invoicePdfUrl() {
+      const paymentId = this.confirmedResult.payment.id;
+      const token =
+        this.confirmedResult.access_token ||
+        this.confirmedResult.booking?.access_token ||
+        "";
+      const base = `/api/v1/payments/${paymentId}/invoice.pdf`;
+      return token ? `${base}?access_token=${encodeURIComponent(token)}` : base;
+    },
+  },
 };
 </script>

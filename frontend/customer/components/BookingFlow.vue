@@ -317,42 +317,67 @@
 
           <div class="col-lg-5">
             <div class="da-card p-4">
-              <h2 class="h6 fw-bold mb-2">Payment Gateway</h2>
-              <p class="small text-muted mb-3">
-                Pick a deterministic test card or enter card details:
-              </p>
-              <div class="d-flex flex-wrap gap-2 mb-3">
-                <button type="button" class="btn btn-outline-success btn-sm" @click="fillTestCard('4242424242424242')">
-                  Approved (4242)
-                </button>
-                <button type="button" class="btn btn-outline-danger btn-sm" @click="fillTestCard('4000000000000002')">
-                  Declined (0002)
-                </button>
-                <button type="button" class="btn btn-outline-warning btn-sm" @click="fillTestCard('4000000000009995')">
-                  Low Funds (9995)
-                </button>
+              <div class="d-flex justify-content-between align-items-center mb-2">
+                <h2 class="h6 fw-bold mb-0">Payment Gateway</h2>
+                <span class="badge text-bg-light border text-dark">
+                  {{ paymentConfig.provider === "stripe" ? "Stripe Elements (PCI-DSS)" : "Emulated Sandbox" }}
+                </span>
               </div>
 
               <div class="mb-3">
-                <label class="form-label small">Cardholder Name</label>
-                <input v-model="paymentForm.cardholder_name" type="text" class="form-control" required />
+                <label for="cardholder-name" class="form-label small">Cardholder Name</label>
+                <input
+                  id="cardholder-name"
+                  v-model="paymentForm.cardholder_name"
+                  type="text"
+                  class="form-control"
+                  required
+                />
               </div>
-              <div class="mb-3">
-                <label class="form-label small">Card Number</label>
-                <input v-model="paymentForm.card_number" type="text" class="form-control" required />
+
+              <!-- PCI-DSS Stripe Elements (Production / Live Stripe mode — zero raw PAN touches Django) -->
+              <div v-if="paymentConfig.provider === 'stripe'" class="mb-4">
+                <label class="form-label small">Card Details (Secured by Stripe)</label>
+                <div id="stripe-card-element" class="form-control py-2"></div>
+                <div class="form-text small">
+                  Card data is tokenized directly in your browser by Stripe Elements and never sent to DjangoAir servers.
+                </div>
               </div>
-              <div class="row g-2 mb-4">
-                <div class="col-4">
-                  <label class="form-label small">Exp Month</label>
-                  <input v-model.number="paymentForm.exp_month" type="number" min="1" max="12" class="form-control" required />
+
+              <!-- Emulated Test Gateway (Development / Sandbox only) -->
+              <div v-else>
+                <p class="small text-muted mb-2">
+                  Pick a deterministic sandbox test card or enter test card details:
+                </p>
+                <div class="d-flex flex-wrap gap-2 mb-3">
+                  <button type="button" class="btn btn-outline-success btn-sm" @click="fillTestCard('4242424242424242')">
+                    Approved (4242)
+                  </button>
+                  <button type="button" class="btn btn-outline-danger btn-sm" @click="fillTestCard('4000000000000002')">
+                    Declined (0002)
+                  </button>
+                  <button type="button" class="btn btn-outline-warning btn-sm" @click="fillTestCard('4000000000009995')">
+                    Low Funds (9995)
+                  </button>
                 </div>
-                <div class="col-4">
-                  <label class="form-label small">Exp Year</label>
-                  <input v-model.number="paymentForm.exp_year" type="number" min="2025" max="2040" class="form-control" required />
+
+                <div class="mb-3">
+                  <label class="form-label small">Card Number</label>
+                  <input v-model="paymentForm.card_number" type="text" class="form-control" required />
                 </div>
-                <div class="col-4">
-                  <label class="form-label small">CVV</label>
-                  <input v-model="paymentForm.cvv" type="text" maxlength="4" class="form-control" required />
+                <div class="row g-2 mb-4">
+                  <div class="col-4">
+                    <label class="form-label small">Exp Month</label>
+                    <input v-model.number="paymentForm.exp_month" type="number" min="1" max="12" class="form-control" required />
+                  </div>
+                  <div class="col-4">
+                    <label class="form-label small">Exp Year</label>
+                    <input v-model.number="paymentForm.exp_year" type="number" min="2025" max="2040" class="form-control" required />
+                  </div>
+                  <div class="col-4">
+                    <label class="form-label small">CVV</label>
+                    <input v-model="paymentForm.cvv" type="text" maxlength="4" class="form-control" required />
+                  </div>
                 </div>
               </div>
 
@@ -381,7 +406,13 @@
 </template>
 
 <script>
-import { defaultOffsetDate, defaultTomorrowDate, formatDateTime } from "../../shared/api";
+import { loadStripe } from "@stripe/stripe-js";
+import {
+  defaultOffsetDate,
+  defaultTomorrowDate,
+  formatDateTime,
+  generateIdempotencyKey,
+} from "../../shared/api";
 import BookingConfirmation from "./BookingConfirmation.vue";
 import BookingSearchHero from "./BookingSearchHero.vue";
 import SeatMapPicker from "./SeatMapPicker.vue";
@@ -399,6 +430,12 @@ export default {
       loading: false,
       error: "",
       airports: [],
+      paymentConfig: {
+        provider: "emulated",
+        stripe_publishable_key: "",
+      },
+      stripeInstance: null,
+      stripeCardElement: null,
       search: {
         tripType: "one_way",
         origin: "JFK",
@@ -423,6 +460,9 @@ export default {
       contactEmail: "",
       passengers: [],
       pendingBookingRef: "",
+      pendingAccessToken: "",
+      bookingIdempotencyKey: "",
+      paymentIdempotencyKey: "",
       paymentForm: {
         cardholder_name: "Alex Traveler",
         card_number: "4242424242424242",
@@ -459,10 +499,23 @@ export default {
   },
   async mounted() {
     try {
-      this.airports = await this.api.request("/fleet/airports/");
+      const [airports, payCfg] = await Promise.all([
+        this.api.request("/fleet/airports/"),
+        this.api.request("/payments/config/").catch(() => ({
+          provider: "emulated",
+          stripe_publishable_key: "",
+        })),
+      ]);
+      this.airports = airports;
+      if (payCfg && payCfg.provider) {
+        this.paymentConfig = payCfg;
+      }
     } catch (err) {
       this.error = err.message;
     }
+  },
+  beforeUnmount() {
+    this.unmountStripeElement();
   },
   methods: {
     formatDateTime,
@@ -470,6 +523,37 @@ export default {
       if (this.step === n) return "active";
       if (this.step > n) return "done";
       return "";
+    },
+    unmountStripeElement() {
+      if (this.stripeCardElement) {
+        try {
+          this.stripeCardElement.unmount();
+        } catch {
+          // Ignore already unmounted element
+        }
+        this.stripeCardElement = null;
+      }
+    },
+    async mountStripeElementIfNeeded() {
+      if (this.paymentConfig.provider !== "stripe") return;
+      if (!this.paymentConfig.stripe_publishable_key) {
+        this.error = "Stripe publishable key is not configured.";
+        return;
+      }
+      await this.$nextTick();
+      const target = document.getElementById("stripe-card-element");
+      if (!target) return;
+      this.unmountStripeElement();
+      if (!this.stripeInstance) {
+        this.stripeInstance = await loadStripe(this.paymentConfig.stripe_publishable_key);
+      }
+      if (!this.stripeInstance) {
+        this.error = "Failed to initialize Stripe Elements.";
+        return;
+      }
+      const elements = this.stripeInstance.elements();
+      this.stripeCardElement = elements.create("card");
+      this.stripeCardElement.mount(target);
     },
     async searchFlights() {
       this.error = "";
@@ -543,7 +627,7 @@ export default {
         this.error = err.message;
       }
     },
-    proceedToCheckout() {
+    async proceedToCheckout() {
       this.passengers = Array.from({ length: this.search.passengers }, (_, i) => ({
         first_name: i === 0 ? "Alex" : `Traveler${i + 1}`,
         last_name: "Morgan",
@@ -552,7 +636,11 @@ export default {
         return_seat_number: this.selectedReturnSeatNumbers[i] || null,
       }));
       this.pendingBookingRef = "";
+      this.pendingAccessToken = "";
+      this.bookingIdempotencyKey = generateIdempotencyKey();
+      this.paymentIdempotencyKey = generateIdempotencyKey();
       this.step = 3;
+      await this.mountStripeElementIfNeeded();
     },
     fillTestCard(num) {
       this.paymentForm.card_number = num;
@@ -561,6 +649,13 @@ export default {
       this.error = "";
       this.loading = true;
       try {
+        if (!this.bookingIdempotencyKey) {
+          this.bookingIdempotencyKey = generateIdempotencyKey();
+        }
+        if (!this.paymentIdempotencyKey) {
+          this.paymentIdempotencyKey = generateIdempotencyKey();
+        }
+
         if (!this.pendingBookingRef) {
           const payload = {
             flight_id: this.selectedFlight.id,
@@ -579,27 +674,75 @@ export default {
           const booking = await this.api.request("/bookings/", {
             method: "POST",
             body: payload,
+            idempotencyKey: this.bookingIdempotencyKey,
           });
           this.pendingBookingRef = booking.booking_reference;
+          this.pendingAccessToken = booking.access_token || "";
         }
 
-        const result = await this.api.request("/payments/charge/", {
-          method: "POST",
-          body: {
-            booking_reference: this.pendingBookingRef,
-            payment_method: "CARD",
-            ...this.paymentForm,
-          },
-        });
-        this.confirmedResult = result;
+        let result;
+        if (this.paymentConfig.provider === "stripe") {
+          if (!this.stripeInstance || !this.stripeCardElement) {
+            throw new Error("Stripe card form is not ready yet. Please refresh and try again.");
+          }
+          const intent = await this.api.request("/payments/create-intent/", {
+            method: "POST",
+            body: { booking_reference: this.pendingBookingRef },
+            idempotencyKey: `${this.paymentIdempotencyKey}-intent`,
+          });
+          const confirmRes = await this.stripeInstance.confirmCardPayment(intent.client_secret, {
+            payment_method: {
+              card: this.stripeCardElement,
+              billing_details: {
+                name: this.paymentForm.cardholder_name,
+                email: this.contactEmail,
+              },
+            },
+          });
+          if (confirmRes.error) {
+            // Fresh payment key for next retry after card failure
+            this.paymentIdempotencyKey = generateIdempotencyKey();
+            throw new Error(confirmRes.error.message || "Card payment failed.");
+          }
+          result = await this.api.request("/payments/charge/", {
+            method: "POST",
+            body: {
+              booking_reference: this.pendingBookingRef,
+              payment_method: "CARD",
+              payment_intent_id: confirmRes.paymentIntent.id,
+              cardholder_name: this.paymentForm.cardholder_name,
+            },
+            idempotencyKey: this.paymentIdempotencyKey,
+          });
+        } else {
+          result = await this.api.request("/payments/charge/", {
+            method: "POST",
+            body: {
+              booking_reference: this.pendingBookingRef,
+              payment_method: "CARD",
+              ...this.paymentForm,
+            },
+            idempotencyKey: this.paymentIdempotencyKey,
+          });
+        }
+
+        this.confirmedResult = {
+          ...result,
+          access_token: result.access_token || this.pendingAccessToken,
+        };
+        this.unmountStripeElement();
         this.step = 4;
       } catch (err) {
+        if (err.status === 402 || err.status === 400) {
+          this.paymentIdempotencyKey = generateIdempotencyKey();
+        }
         this.error = err.message;
       } finally {
         this.loading = false;
       }
     },
     resetFlow() {
+      this.unmountStripeElement();
       this.step = 1;
       this.selectedFlight = null;
       this.selectedSeat = null;
@@ -611,6 +754,9 @@ export default {
       this.returnHoldToken = "";
       this.selectedOptionIds = [];
       this.pendingBookingRef = "";
+      this.pendingAccessToken = "";
+      this.bookingIdempotencyKey = "";
+      this.paymentIdempotencyKey = "";
       this.confirmedResult = null;
       this.discountCode = "";
       this.discountPreview = 0;
