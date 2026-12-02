@@ -186,6 +186,14 @@
                   <span v-else-if="t.status === 'RESERVED'" class="text-warning small fw-semibold">
                     Payment Required
                   </span>
+                  <button
+                    v-else-if="t.status === 'DISRUPTED'"
+                    class="btn btn-outline-danger btn-sm"
+                    :disabled="loading"
+                    @click="claimDisruptionRefund(t.ticket_code)"
+                  >
+                    Claim 100% Refund
+                  </button>
                 </div>
               </div>
             </div>
@@ -328,6 +336,7 @@ export default {
         BOARDED: "text-bg-dark",
         CANCELLED: "text-bg-danger",
         RESERVED: "text-bg-warning",
+        DISRUPTED: "text-bg-warning text-dark",
       };
       return map[status] || "text-bg-secondary";
     },
@@ -499,6 +508,27 @@ export default {
         await this.loadOverview();
       } catch (err) {
         this.error = err.message;
+      }
+    },
+    async claimDisruptionRefund(ticketCode) {
+      this.error = "";
+      this.success = "";
+      this.loading = true;
+      try {
+        const res = await this.api.request(`/cabinet/tickets/${ticketCode}/claim-refund/`, {
+          method: "POST",
+          idempotencyKey: generateIdempotencyKey(),
+        });
+        const dest =
+          res.refund_destination === "stripe"
+            ? "your original Stripe payment method"
+            : "your Personal Cabinet balance";
+        this.success = `Refund of $${res.refund_amount} initiated to ${dest} for ticket ${ticketCode}.`;
+        await this.loadOverview();
+      } catch (err) {
+        this.error = err.message;
+      } finally {
+        this.loading = false;
       }
     },
     async downloadBoardingPass(ticketCode) {

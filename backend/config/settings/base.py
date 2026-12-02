@@ -232,6 +232,10 @@ CELERY_BEAT_SCHEDULE = {
         "task": "integrations.prune_old_outbox_events",
         "schedule": 86400.0,
     },
+    "retry-pending-stripe-refunds-every-2m": {
+        "task": "payments.retry_pending_stripe_refunds",
+        "schedule": 120.0,
+    },
 }
 
 # Email

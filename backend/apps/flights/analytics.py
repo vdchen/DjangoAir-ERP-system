@@ -1,7 +1,7 @@
 from datetime import timedelta
 from decimal import Decimal
 
-from django.db.models import Count, F, Q, Sum
+from django.db.models import Case, Count, DecimalField, F, Q, Sum, When
 from django.utils import timezone
 
 from apps.bookings.models import Booking, BookingStatus, Ticket, TicketOption, TicketStatus
@@ -23,7 +23,10 @@ def compute_supervisor_analytics(*, days: int = 30) -> dict:
     bookings_qs = Booking.objects.filter(created_at__gte=since)
     booking_counts = bookings_qs.aggregate(
         total=Count("id"),
-        paid=Count("id", filter=Q(status=BookingStatus.PAID)),
+        paid=Count(
+            "id",
+            filter=Q(status__in=[BookingStatus.PAID, BookingStatus.PARTIALLY_CANCELLED]),
+        ),
         cancelled=Count("id", filter=Q(status=BookingStatus.CANCELLED)),
     )
     total_bookings = booking_counts["total"] or 0
@@ -33,14 +36,23 @@ def compute_supervisor_analytics(*, days: int = 30) -> dict:
         round((cancelled_bookings / total_bookings) * 100.0, 2) if total_bookings else 0.0
     )
 
-    # 2. Payment revenue metrics (gross = SUCCEEDED + REFUNDED so net = gross - refunded = SUCCEEDED)
+    # 2. Payment revenue metrics (handles full, partial, and pending-refund payments accurately)
+    captured_statuses = [
+        PaymentStatus.SUCCEEDED,
+        PaymentStatus.PARTIALLY_REFUNDED,
+        PaymentStatus.REFUND_PENDING,
+        PaymentStatus.REFUNDED,
+    ]
     payments_qs = Payment.objects.filter(created_at__gte=since)
+    effective_refund_expr = Case(
+        When(refunded_amount__gt=Decimal("0.00"), then=F("refunded_amount")),
+        When(status=PaymentStatus.REFUNDED, then=F("amount")),
+        default=Decimal("0.00"),
+        output_field=DecimalField(max_digits=12, decimal_places=2),
+    )
     pay_agg = payments_qs.aggregate(
-        gross=Sum(
-            "amount",
-            filter=Q(status__in=[PaymentStatus.SUCCEEDED, PaymentStatus.REFUNDED]),
-        ),
-        refunded=Sum("amount", filter=Q(status=PaymentStatus.REFUNDED)),
+        gross=Sum("amount", filter=Q(status__in=captured_statuses)),
+        refunded=Sum(effective_refund_expr),
     )
     gross_revenue = (pay_agg["gross"] or Decimal("0.00")).quantize(Decimal("0.01"))
     refunded_amount = (pay_agg["refunded"] or Decimal("0.00")).quantize(Decimal("0.01"))

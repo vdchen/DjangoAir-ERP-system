@@ -1,4 +1,4 @@
-# DjangoAir ERP — API & Integration Contracts (`v1.3.0`)
+# DjangoAir ERP — API & Integration Contracts (`v1.3.1`)
 
 All REST API endpoints are served under `/api/v1/` through Nginx. DRF defaults to fail-closed `IsAuthenticated` (`AllowAny` only on explicitly public endpoints). Authenticated requests pass `Authorization: Bearer <access_token>`.
 
@@ -30,7 +30,7 @@ All REST API endpoints are served under `/api/v1/` through Nginx. DRF defaults t
 | `GET` | `/api/v1/flights/<id>/seat-map/` | Public | Interactive cabin seat map (`ECO` 6-col; `BUS`/`FST` 4-col) with Redis Lua holds |
 | `POST/DELETE` | `/api/v1/flights/<id>/seat-holds/` | Public (Throttled) | Place/release atomic Redis Lua TTL holds (max 4 seats/req, 600s max TTL, owner token verified) |
 | `GET/POST` | `/api/v1/staff/flights/` | Check-in+ / Supervisor | List flights; Supervisor creates flights (blocks `GROUNDED` aircraft) |
-| `POST` | `/api/v1/staff/flights/<id>/cancel/` | Supervisor | Cancel flight, issue prorated refund to `CustomerProfile.balance`, emit outbox + email passengers |
+| `POST` | `/api/v1/staff/flights/<id>/cancel/` | Supervisor | Cancel flight with `resolution_mode="REFUND"` (default: immediate prorated Stripe async refund or local balance credit; permanently blocks `$0` Copilot rebooking) or `"PASSENGER_CHOICE"` (marks paid tickets `DISRUPTED` so passengers choose either `$0` Copilot rebooking OR 100% leg refund). Marks round-trips with remaining active leg `PARTIALLY_CANCELLED`. |
 | `GET/POST/PATCH/DELETE` | `/api/v1/staff/options/` · `.../<id>/` | Check-in+ / Supervisor | Manage flight extra options |
 
 ## 3. Bookings, Payments & Customer Personal Cabinet
@@ -42,20 +42,22 @@ All REST API endpoints are served under `/api/v1/` through Nginx. DRF defaults t
 | `GET` | `/api/v1/bookings/<reference>/` | Owner, Staff, or `?access_token=<signed>` | Retrieve booking & ticket details (unsigned anonymous requests return `401`/`403`) |
 | `GET` | `/api/v1/payments/config/` | Public | Active `payment_provider` (`stripe`/`emulated`) & `stripe_publishable_key` |
 | `POST` | `/api/v1/payments/create-intent/` | Public / Auth (`Idempotency-Key`) | Create Stripe `PaymentIntent` outside DB locks for booking checkout or balance top-up |
-| `POST` | `/api/v1/payments/charge/` | Public / Auth (`Idempotency-Key`) | Lock-free 3-phase Stripe/Emulated charge or authenticated Cabinet Balance debit (raw PAN/CVV rejected in Stripe mode) |
-| `POST` | `/api/v1/payments/webhooks/stripe/` | Stripe Signed (`Stripe-Signature`) | Verified amount/currency reconciliation with terminal-state guards and late-cancel balance credit |
+| `POST` | `/api/v1/payments/charge/` | Public / Auth (`Idempotency-Key`) | Lock-free 3-phase Stripe/Emulated charge or authenticated Cabinet Balance debit (raw PAN/CVV rejected in Stripe mode; `Retry-After: 1` on in-flight `409`) |
+| `POST` | `/api/v1/payments/webhooks/stripe/` | Stripe Signed (`Stripe-Signature`) | Verified `payment_intent.succeeded` / `charge.refunded` / `refund.updated` reconciliation with terminal-state guards, late-cancel Stripe refund initiation, and DB-crash recovery via `metadata.payment_id` |
 | `GET` | `/api/v1/payments/<id>/invoice/` · `.../invoice.pdf` | Owner, Staff, or `?access_token=<signed>` | Itemized JSON invoice or printable PDF invoice |
 | `GET` | `/api/v1/cabinet/overview/` | Authenticated | Personal cabinet: profile, balance, upcoming & previous tickets |
 | `POST` | `/api/v1/cabinet/balance/top-up/` | Authenticated (`Idempotency-Key`) | Ledgered card/Stripe balance top-up (`$1.00`–`$10,000.00`) |
-| `POST` | `/api/v1/cabinet/tickets/<ticket_code>/check-in/` | Authenticated (Owner) | Online check-in (`PAID` -> `CHECKED_IN`) |
-| `GET` | `/api/v1/cabinet/tickets/<ticket_code>/boarding-pass.pdf` | Authenticated (Owner) | Redis-cached PDF boarding pass with QR code (`PAID`/`CHECKED_IN`/`BOARDED` only; rejects `RESERVED`/`CANCELLED`) |
+| `POST` | `/api/v1/cabinet/tickets/<ticket_code>/check-in/` | Authenticated (Owner) | Online check-in (`PAID` -> `CHECKED_IN`; blocks cancelled bookings, `DISRUPTED`, refunded, or rebooked tickets) |
+| `POST` | `/api/v1/cabinet/tickets/<ticket_code>/claim-refund/` | Authenticated (Owner) | Claim 100% leg refund for a `DISRUPTED` ticket (mutually exclusive with Copilot rebooking; voids pending proposals and routes refund via Stripe async `PaymentRefund` or local balance) |
+| `GET` | `/api/v1/cabinet/tickets/<ticket_code>/boarding-pass.pdf` | Authenticated (Owner) | Redis-cached PDF boarding pass with QR code (`PAID`/`CHECKED_IN`/`BOARDED` only; supports remaining active leg on `PARTIALLY_CANCELLED` round-trips) |
 
 ## 4. AI Copilot, Loyalty & GDPR Privacy
 
 | Method | Path | Access | Description |
 | :--- | :--- | :--- | :--- |
-| `POST` | `/api/v1/copilot/assist/` | Authenticated + `AI_COPILOT_PROCESSING` Consent | Policy RAG + grounded disruption assistant creating paid-only, time-bounded HITL `RebookingProposal` |
-| `POST` | `/api/v1/copilot/proposals/<id>/{confirm,reject}/` | Owner or Supervisor | Execute atomic single-use rebooking (with Q4 involuntary balance debit-back) or reject proposal |
+| `GET` | `/api/v1/copilot/config/` | Authenticated | Honest runtime config: `provider`, `mode` (`live_llm` vs `deterministic_fallback`), `retrieval_engine` (`bm25_stemmed_trigram`), and `security_boundaries` |
+| `POST` | `/api/v1/copilot/assist/` | Authenticated + `AI_COPILOT_PROCESSING` Consent | BM25+stemming Policy RAG + grounded disruption assistant creating deduplicated, paid-only, time-bounded HITL `RebookingProposal` (auto-supersedes older pending proposals) |
+| `POST` | `/api/v1/copilot/proposals/<id>/{confirm,reject}/` | Owner or Supervisor | Execute atomic single-use rebooking (`$0` involuntary for `DISRUPTED` tickets only, permanently marking `DisruptionResolution.REBOOKED` to prevent double-dip) or reject proposal |
 | `GET` | `/api/v1/loyalty/me/` | Authenticated | SkyMiles balance, lifetime miles, tier (`BRONZE`–`PLATINUM`), and miles transaction history |
 | `GET/POST` | `/api/v1/privacy/consents/` | Authenticated | View & toggle immutable GDPR consent records |
 | `POST` | `/api/v1/privacy/export/` | Authenticated | GDPR Art. 15/20 DSAR personal data JSON export (bookings, payments, loyalty, proposals, emails, consents) |

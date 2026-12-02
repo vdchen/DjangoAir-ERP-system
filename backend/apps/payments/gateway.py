@@ -21,6 +21,14 @@ class GatewayResult:
     client_secret: str = ""
 
 
+@dataclass
+class RefundResult:
+    success: bool
+    refund_id: str
+    provider: str = "emulated_gateway"
+    failure_reason: str = ""
+
+
 class PaymentProvider(Protocol):
     """Strategy interface implemented by all DjangoAir payment gateway adapters."""
 
@@ -37,7 +45,18 @@ class PaymentProvider(Protocol):
         idempotency_key: str | None = None,
         payment_method_id: str = "",
         payment_intent_id: str = "",
+        metadata: dict[str, str] | None = None,
     ) -> GatewayResult: ...
+
+    def refund(
+        self,
+        *,
+        transaction_id: str,
+        amount: Decimal,
+        currency: str = "USD",
+        idempotency_key: str | None = None,
+        reason: str = "",
+    ) -> RefundResult: ...
 
 
 class EmulatedGatewayProvider:
@@ -62,6 +81,7 @@ class EmulatedGatewayProvider:
         idempotency_key: str | None = None,
         payment_method_id: str = "",
         payment_intent_id: str = "",
+        metadata: dict[str, str] | None = None,
     ) -> GatewayResult:
         digits = re.sub(r"\D", "", card_number or "")
         tx_id = f"TXN-{secrets.token_hex(6).upper()}"
@@ -113,6 +133,21 @@ class EmulatedGatewayProvider:
             success=True,
             transaction_id=tx_id,
             card_last4=last4,
+        )
+
+    def refund(
+        self,
+        *,
+        transaction_id: str,
+        amount: Decimal,
+        currency: str = "USD",
+        idempotency_key: str | None = None,
+        reason: str = "",
+    ) -> RefundResult:
+        return RefundResult(
+            success=True,
+            refund_id=f"EMU-RFD-{secrets.token_hex(6).upper()}",
+            provider="emulated_gateway",
         )
 
 
@@ -291,6 +326,7 @@ class StripeGatewayProvider:
         idempotency_key: str | None = None,
         payment_method_id: str = "",
         payment_intent_id: str = "",
+        metadata: dict[str, str] | None = None,
     ) -> GatewayResult:
         import stripe
 
@@ -339,6 +375,8 @@ class StripeGatewayProvider:
             "description": f"DjangoAir payment ({cardholder_name or 'Customer'})",
             "expand": ["latest_charge", "payment_method"],
         }
+        if metadata:
+            params["metadata"] = metadata
         if idempotency_key:
             params["idempotency_key"] = idempotency_key
 
@@ -387,6 +425,77 @@ class StripeGatewayProvider:
             card_last4=last4,
             failure_reason=f"Stripe PaymentIntent status: {intent_status or 'unknown'}",
             provider="stripe",
+        )
+
+    def refund(
+        self,
+        *,
+        transaction_id: str,
+        amount: Decimal,
+        currency: str = "USD",
+        idempotency_key: str | None = None,
+        reason: str = "",
+    ) -> RefundResult:
+        import stripe
+
+        if not self.api_key:
+            return RefundResult(
+                success=False,
+                refund_id="",
+                provider="stripe",
+                failure_reason="Stripe gateway is not configured (missing STRIPE_SECRET_KEY).",
+            )
+        if not transaction_id or not transaction_id.startswith("pi_"):
+            return RefundResult(
+                success=False,
+                refund_id="",
+                provider="stripe",
+                failure_reason=f"Cannot refund non-PaymentIntent transaction '{transaction_id}'.",
+            )
+
+        cents = int((Decimal(amount) * 100).quantize(Decimal("1")))
+        if cents <= 0:
+            return RefundResult(
+                success=False,
+                refund_id="",
+                provider="stripe",
+                failure_reason="Refund amount must be positive.",
+            )
+
+        self._configure_http_client(stripe)
+        params: dict = {
+            "payment_intent": transaction_id,
+            "amount": cents,
+            "reason": "requested_by_customer",
+        }
+        if reason:
+            params["metadata"] = {"reason": reason[:200]}
+        if idempotency_key:
+            params["idempotency_key"] = idempotency_key
+
+        try:
+            refund_obj = stripe.Refund.create(api_key=self.api_key, **params)
+        except stripe.StripeError as exc:
+            return RefundResult(
+                success=False,
+                refund_id="",
+                provider="stripe",
+                failure_reason=f"Stripe refund error: {exc.user_message or str(exc)}",
+            )
+
+        refund_id = str(refund_obj.get("id", ""))
+        refund_status = str(refund_obj.get("status", ""))
+        if refund_status in ("succeeded", "pending"):
+            return RefundResult(
+                success=True,
+                refund_id=refund_id,
+                provider="stripe",
+            )
+        return RefundResult(
+            success=False,
+            refund_id=refund_id,
+            provider="stripe",
+            failure_reason=f"Stripe Refund status: {refund_status or 'unknown'}",
         )
 
 

@@ -1,11 +1,13 @@
 import logging
 import secrets
+import uuid
 from dataclasses import dataclass
 from decimal import Decimal
 from functools import partial
 from http import HTTPStatus
 
 from django.db import IntegrityError, transaction
+from django.db.models import Sum
 from django.utils import timezone
 
 from apps.accounts.models import CustomerProfile, SocialAccount, User
@@ -17,7 +19,14 @@ from apps.integrations.metrics import PAYMENTS_TOTAL
 from apps.notifications.tasks import send_booking_confirmation_email
 
 from .gateway import PaymentProvider, StripeGatewayProvider, get_payment_provider
-from .models import Payment, PaymentPurpose, PaymentStatus, generate_invoice_number
+from .models import (
+    Payment,
+    PaymentPurpose,
+    PaymentRefund,
+    PaymentRefundStatus,
+    PaymentStatus,
+    generate_invoice_number,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -360,15 +369,30 @@ def charge_booking_payment(
                 booking=booking, transaction_id=payment_intent_id
             ).first()
         if pending_payment is None:
-            pending_payment = _create_payment_with_retry(
-                booking=booking,
-                user=booking.user,
-                purpose=PaymentPurpose.BOOKING,
-                transaction_id=f"PEND-{secrets.token_hex(8).upper()}",
-                provider="pending",
-                amount=charge_amount,
-                status=PaymentStatus.PENDING,
-            )
+            existing_pending = Payment.objects.filter(
+                booking=booking, status=PaymentStatus.PENDING
+            ).first()
+            if existing_pending is not None:
+                raise PaymentProcessingError(
+                    "A payment attempt is already in progress for this booking. Please retry shortly.",
+                    status_code=int(HTTPStatus.CONFLICT),
+                    payment=existing_pending,
+                )
+            try:
+                pending_payment = _create_payment_with_retry(
+                    booking=booking,
+                    user=booking.user,
+                    purpose=PaymentPurpose.BOOKING,
+                    transaction_id=f"PEND-{secrets.token_hex(8).upper()}",
+                    provider="pending",
+                    amount=charge_amount,
+                    status=PaymentStatus.PENDING,
+                )
+            except IntegrityError as exc:
+                raise PaymentProcessingError(
+                    "A payment attempt is already in progress for this booking. Please retry shortly.",
+                    status_code=int(HTTPStatus.CONFLICT),
+                ) from exc
         pending_payment_id = pending_payment.id
 
     # Phase 2: External gateway HTTP call strictly OUTSIDE any PostgreSQL lock/transaction
@@ -383,6 +407,7 @@ def charge_booking_payment(
         idempotency_key=idempotency_key,
         payment_method_id=payment_method_id,
         payment_intent_id=payment_intent_id,
+        metadata={"payment_id": str(pending_payment_id), "booking_reference": normalized_ref},
     )
 
     # Phase 3: Short atomic transaction in canonical Booking -> Payment lock order
@@ -424,33 +449,85 @@ def charge_booking_payment(
                 client_secret=result.client_secret,
             )
 
-        # Gateway succeeded! Check if booking expired while external Stripe call was in flight
+        # Gateway succeeded! Check if booking expired while external payment call was in flight
         if booking.status == BookingStatus.CANCELLED:
-            profile, _ = CustomerProfile.objects.get_or_create(user_id=booking_user_id)
-            profile.credit(charge_amount)
-            payment.status = PaymentStatus.REFUNDED
             payment.paid_at = timezone.now()
-            payment.failure_reason = "Booking expired during payment; credited to customer balance."
-            payment.save(
-                update_fields=[
-                    "transaction_id",
-                    "provider",
-                    "card_last4",
-                    "status",
-                    "paid_at",
-                    "failure_reason",
-                ]
-            )
+            if result.provider == "stripe":
+                from .tasks import execute_stripe_refund
+
+                payment.status = PaymentStatus.REFUND_PENDING
+                payment.failure_reason = (
+                    "Booking expired during payment; asynchronous Stripe refund initiated."
+                )
+                payment.save(
+                    update_fields=[
+                        "transaction_id",
+                        "provider",
+                        "card_last4",
+                        "status",
+                        "paid_at",
+                        "failure_reason",
+                    ]
+                )
+                refund_row = PaymentRefund.objects.create(
+                    payment=payment,
+                    booking=booking,
+                    amount=charge_amount,
+                    currency=payment.currency,
+                    status=PaymentRefundStatus.PENDING,
+                    provider="stripe",
+                    idempotency_key=f"rfd-late-{payment.id}",
+                    reason="Booking expired during Stripe charge",
+                )
+                transaction.on_commit(partial(execute_stripe_refund.delay, str(refund_row.id)))
+                detail_msg = (
+                    "Booking expired while payment was processing; an automatic refund to your "
+                    "original Stripe payment method has been initiated."
+                )
+            else:
+                profile, _ = CustomerProfile.objects.get_or_create(user_id=booking_user_id)
+                profile.credit(charge_amount)
+                payment.status = PaymentStatus.REFUNDED
+                payment.refunded_amount = charge_amount
+                payment.failure_reason = "Booking expired during payment; credited to customer balance."
+                payment.save(
+                    update_fields=[
+                        "transaction_id",
+                        "provider",
+                        "card_last4",
+                        "status",
+                        "refunded_amount",
+                        "paid_at",
+                        "failure_reason",
+                    ]
+                )
+                PaymentRefund.objects.create(
+                    payment=payment,
+                    booking=booking,
+                    amount=charge_amount,
+                    currency=payment.currency,
+                    status=PaymentRefundStatus.SUCCEEDED,
+                    provider="cabinet_balance",
+                    external_refund_id=f"BAL-RFD-{secrets.token_hex(6).upper()}",
+                    idempotency_key=f"rfd-late-{payment.id}",
+                    reason="Booking expired during emulated charge",
+                    completed_at=timezone.now(),
+                )
+                detail_msg = (
+                    "Booking expired while payment was processing; the full amount was credited "
+                    "to your Personal Cabinet balance."
+                )
             publish_domain_event(
                 "payment.late_reconciled",
                 {
                     "booking_reference": booking.booking_reference,
                     "transaction_id": payment.transaction_id,
-                    "credited_amount": str(charge_amount),
+                    "refund_amount": str(charge_amount),
+                    "provider": result.provider,
                 },
             )
             raise PaymentProcessingError(
-                "Booking expired while payment was processing; the full amount was credited to your Personal Cabinet balance.",
+                detail_msg,
                 status_code=int(HTTPStatus.CONFLICT),
                 payment=payment,
             )
@@ -567,21 +644,228 @@ def top_up_customer_balance(
     )
 
 
+REFUNDABLE_PAYMENT_STATUSES = (
+    PaymentStatus.SUCCEEDED,
+    PaymentStatus.PARTIALLY_REFUNDED,
+    PaymentStatus.REFUND_PENDING,
+)
+
+
+def _payment_pending_refund_total(payment: Payment) -> Decimal:
+    agg = payment.refunds.filter(
+        status__in=[PaymentRefundStatus.PENDING, PaymentRefundStatus.FAILED]
+    ).aggregate(total=Sum("amount"))
+    return (agg["total"] or Decimal("0.00")).quantize(Decimal("0.01"))
+
+
+def get_booking_remaining_refundable_amount(booking: Booking) -> Decimal:
+    """Return total remaining unrefunded cash across captured payments for a booking."""
+    payments = list(
+        Payment.objects.filter(
+            booking=booking,
+            status__in=REFUNDABLE_PAYMENT_STATUSES,
+        ).order_by("id")
+    )
+    remaining = Decimal("0.00")
+    for p in payments:
+        reserved = (p.refunded_amount + _payment_pending_refund_total(p)).quantize(Decimal("0.01"))
+        remaining += max(p.amount - reserved, Decimal("0.00"))
+    return remaining.quantize(Decimal("0.01"))
+
+
+def initiate_payment_refund(
+    *,
+    booking: Booking,
+    amount: Decimal,
+    reason: str,
+    idempotency_seed: str,
+) -> tuple[list[PaymentRefund], str]:
+    """Allocate a partial or full refund across captured payments for a locked booking.
+
+    Caller MUST hold `Booking.select_for_update(of=("self",))`.
+    - `stripe` payments: create `PaymentRefund(status=PENDING)` and schedule async `execute_stripe_refund`
+      via `transaction.on_commit(...)` (NEVER credits cabinet balance, NEVER prematurely sets REFUNDED).
+    - `emulated_gateway` / `cabinet_balance` / other local providers: credit `CustomerProfile.balance`
+      atomically and record `PaymentRefund(status=SUCCEEDED)`.
+
+    Returns `(created_refunds, refund_destination)` where destination is `"stripe"`, `"cabinet_balance"`, or `"none"`.
+    """
+    from .tasks import execute_stripe_refund
+
+    target = Decimal(amount).quantize(Decimal("0.01"))
+    if target <= Decimal("0.00"):
+        return [], "none"
+
+    locked_payments = list(
+        Payment.objects.select_for_update(of=("self",))
+        .filter(booking=booking, status__in=REFUNDABLE_PAYMENT_STATUSES)
+        .order_by("id")
+    )
+
+    created: list[PaymentRefund] = []
+    remaining_to_refund = target
+    used_stripe = False
+    used_balance = False
+
+    for payment in locked_payments:
+        if remaining_to_refund <= Decimal("0.00"):
+            break
+        pending_sum = _payment_pending_refund_total(payment)
+        available = max(
+            payment.amount - payment.refunded_amount - pending_sum,
+            Decimal("0.00"),
+        ).quantize(Decimal("0.01"))
+        if available <= Decimal("0.00"):
+            continue
+
+        alloc = min(remaining_to_refund, available).quantize(Decimal("0.01"))
+        idem_key = f"rfd-{idempotency_seed}-{payment.id}"[:128]
+
+        if payment.provider == "stripe":
+            refund_row = PaymentRefund.objects.create(
+                payment=payment,
+                booking=booking,
+                amount=alloc,
+                currency=payment.currency,
+                status=PaymentRefundStatus.PENDING,
+                provider="stripe",
+                idempotency_key=idem_key,
+                reason=reason[:255],
+            )
+            if (payment.refunded_amount + pending_sum + alloc) >= payment.amount:
+                payment.status = PaymentStatus.REFUND_PENDING
+                payment.save(update_fields=["status"])
+            transaction.on_commit(partial(execute_stripe_refund.delay, str(refund_row.id)))
+            created.append(refund_row)
+            used_stripe = True
+        else:
+            profile, _ = CustomerProfile.objects.get_or_create(user=booking.user)
+            profile.credit(alloc)
+            refund_row = PaymentRefund.objects.create(
+                payment=payment,
+                booking=booking,
+                amount=alloc,
+                currency=payment.currency,
+                status=PaymentRefundStatus.SUCCEEDED,
+                provider="cabinet_balance",
+                external_refund_id=f"BAL-RFD-{secrets.token_hex(6).upper()}",
+                idempotency_key=idem_key,
+                reason=reason[:255],
+                completed_at=timezone.now(),
+            )
+            new_refunded = min(
+                payment.amount,
+                (payment.refunded_amount + alloc).quantize(Decimal("0.01")),
+            )
+            payment.refunded_amount = new_refunded
+            payment.status = (
+                PaymentStatus.REFUNDED
+                if new_refunded >= payment.amount
+                else PaymentStatus.PARTIALLY_REFUNDED
+            )
+            payment.save(update_fields=["refunded_amount", "status"])
+            created.append(refund_row)
+            used_balance = True
+
+        remaining_to_refund = (remaining_to_refund - alloc).quantize(Decimal("0.01"))
+
+    if used_stripe and not used_balance:
+        destination = "stripe"
+    elif used_balance:
+        destination = "cabinet_balance"
+    else:
+        destination = "none"
+    return created, destination
+
+
 @transaction.atomic
 def handle_stripe_webhook_event(event: dict) -> dict:
-    """Idempotently reconcile asynchronous Stripe PaymentIntent webhook events with strict verification."""
+    """Idempotently reconcile asynchronous Stripe PaymentIntent & Refund webhook events."""
     event_type = str(event.get("type", ""))
     obj = event.get("data", {}).get("object", {}) or {}
-    intent_id = str(obj.get("id", "")).strip()
-    if not intent_id:
+    obj_id = str(obj.get("id", "")).strip()
+    if not obj_id:
         return {"handled": False, "reason": "missing_intent_id"}
 
+    # Handle refund reconciliation webhooks (charge.refunded / refund.updated)
+    if event_type in ("charge.refunded", "refund.updated"):
+        pi_id = str(obj.get("payment_intent") or "").strip()
+        if not pi_id:
+            return {"handled": False, "reason": "missing_payment_intent"}
+        payment_meta = (
+            Payment.objects.filter(transaction_id=pi_id).values("id", "booking_id").first()
+        )
+        if payment_meta is None:
+            return {"handled": False, "reason": "payment_not_found", "transaction_id": pi_id}
+        if payment_meta["booking_id"] is not None:
+            Booking.objects.select_for_update(of=("self",)).filter(
+                pk=payment_meta["booking_id"]
+            ).first()
+        payment = Payment.objects.select_for_update(of=("self",)).get(pk=payment_meta["id"])
+
+        if event_type == "charge.refunded":
+            amount_refunded_cents = obj.get("amount_refunded")
+            if amount_refunded_cents is not None:
+                refunded_dec = min(
+                    payment.amount,
+                    (Decimal(int(amount_refunded_cents)) / Decimal("100")).quantize(Decimal("0.01")),
+                )
+                if refunded_dec > payment.refunded_amount:
+                    payment.refunded_amount = refunded_dec
+                    payment.status = (
+                        PaymentStatus.REFUNDED
+                        if refunded_dec >= payment.amount
+                        else PaymentStatus.PARTIALLY_REFUNDED
+                    )
+                    payment.save(update_fields=["refunded_amount", "status"])
+            return {"handled": True, "status": payment.status, "transaction_id": pi_id}
+
+        # refund.updated
+        refund_row = (
+            PaymentRefund.objects.select_for_update(of=("self",))
+            .filter(payment=payment, external_refund_id=obj_id)
+            .first()
+        )
+        r_status = str(obj.get("status", ""))
+        if refund_row is not None and r_status == "succeeded" and refund_row.status != PaymentRefundStatus.SUCCEEDED:
+            refund_row.status = PaymentRefundStatus.SUCCEEDED
+            refund_row.completed_at = timezone.now()
+            refund_row.failure_reason = ""
+            refund_row.save(update_fields=["status", "completed_at", "failure_reason"])
+            new_refunded = min(
+                payment.amount,
+                (payment.refunded_amount + refund_row.amount).quantize(Decimal("0.01")),
+            )
+            payment.refunded_amount = new_refunded
+            payment.status = (
+                PaymentStatus.REFUNDED
+                if new_refunded >= payment.amount
+                else PaymentStatus.PARTIALLY_REFUNDED
+            )
+            payment.save(update_fields=["refunded_amount", "status"])
+        return {"handled": True, "status": payment.status, "transaction_id": pi_id}
+
+    intent_id = obj_id
     # Canonical lock hierarchy: Booking -> Payment (both with of=("self",))
     payment_meta = (
         Payment.objects.filter(transaction_id=intent_id)
         .values("id", "booking_id")
         .first()
     )
+    if payment_meta is None:
+        # Phase 3 crash recovery: match via Stripe metadata.payment_id if local tx_id is still PEND-*
+        meta_pid = str((obj.get("metadata") or {}).get("payment_id") or "").strip()
+        if meta_pid:
+            try:
+                parsed_pid = uuid.UUID(meta_pid)
+            except ValueError:
+                parsed_pid = None
+            if parsed_pid is not None:
+                payment_meta = (
+                    Payment.objects.filter(pk=parsed_pid)
+                    .values("id", "booking_id")
+                    .first()
+                )
     if payment_meta is None:
         return {"handled": False, "reason": "payment_not_found", "transaction_id": intent_id}
 
@@ -599,8 +883,23 @@ def handle_stripe_webhook_event(event: dict) -> dict:
         .get(pk=payment_meta["id"])
     )
 
+    # Heal placeholder transaction_id from Phase 1 if matched via metadata.payment_id
+    if (
+        payment.transaction_id != intent_id
+        and payment.transaction_id.startswith("PEND-")
+        and not Payment.objects.filter(transaction_id=intent_id).exclude(pk=payment.pk).exists()
+    ):
+        payment.transaction_id = intent_id
+        payment.provider = "stripe"
+        payment.save(update_fields=["transaction_id", "provider"])
+
     if event_type == "payment_intent.succeeded":
-        if payment.status in (PaymentStatus.SUCCEEDED, PaymentStatus.REFUNDED):
+        if payment.status in (
+            PaymentStatus.SUCCEEDED,
+            PaymentStatus.REFUND_PENDING,
+            PaymentStatus.PARTIALLY_REFUNDED,
+            PaymentStatus.REFUNDED,
+        ):
             return {"handled": True, "idempotent": True, "transaction_id": intent_id}
 
         # H-4: Verify amount_received & currency whenever provided by Stripe
@@ -646,25 +945,40 @@ def handle_stripe_webhook_event(event: dict) -> dict:
             return {"handled": True, "status": PaymentStatus.SUCCEEDED, "transaction_id": intent_id}
 
         if locked_booking is not None and locked_booking.status == BookingStatus.CANCELLED:
-            # H-4: Late webhook succeeded after booking expired -> credit customer balance so money isn't lost!
-            profile, _ = CustomerProfile.objects.get_or_create(user=locked_booking.user)
-            profile.credit(payment.amount)
-            payment.status = PaymentStatus.REFUNDED
+            # Late Stripe success after booking expiry -> initiate real async Stripe refund (never credit balance)
+            from .tasks import execute_stripe_refund
+
+            payment.status = PaymentStatus.REFUND_PENDING
             payment.paid_at = timezone.now()
-            payment.failure_reason = "Late Stripe success after booking expiry; credited to balance."
+            payment.failure_reason = (
+                "Late Stripe success after booking expiry; asynchronous Stripe refund initiated."
+            )
             payment.save(update_fields=["status", "paid_at", "failure_reason"])
+            refund_row = PaymentRefund.objects.create(
+                payment=payment,
+                booking=locked_booking,
+                amount=payment.amount,
+                currency=payment.currency,
+                status=PaymentRefundStatus.PENDING,
+                provider="stripe",
+                idempotency_key=f"rfd-wh-late-{payment.id}",
+                reason="Late Stripe webhook success after booking expiry",
+            )
+            transaction.on_commit(partial(execute_stripe_refund.delay, str(refund_row.id)))
             publish_domain_event(
                 "payment.late_reconciled",
                 {
                     "booking_reference": locked_booking.booking_reference,
                     "transaction_id": intent_id,
-                    "credited_amount": str(payment.amount),
+                    "refund_amount": str(payment.amount),
+                    "provider": "stripe",
                 },
             )
             return {
                 "handled": True,
-                "status": PaymentStatus.REFUNDED,
-                "reconciled_to_balance": True,
+                "status": PaymentStatus.REFUND_PENDING,
+                "stripe_refund_initiated": True,
+                "refund_id": str(refund_row.id),
                 "transaction_id": intent_id,
             }
 
@@ -680,7 +994,12 @@ def handle_stripe_webhook_event(event: dict) -> dict:
 
     if event_type == "payment_intent.payment_failed":
         # H-4: Terminal SUCCEEDED / REFUNDED payments MUST NEVER be overwritten by out-of-order failure events
-        if payment.status in (PaymentStatus.SUCCEEDED, PaymentStatus.REFUNDED):
+        if payment.status in (
+            PaymentStatus.SUCCEEDED,
+            PaymentStatus.REFUND_PENDING,
+            PaymentStatus.PARTIALLY_REFUNDED,
+            PaymentStatus.REFUNDED,
+        ):
             return {
                 "handled": True,
                 "idempotent": True,

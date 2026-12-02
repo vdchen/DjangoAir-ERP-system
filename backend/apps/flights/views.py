@@ -303,13 +303,14 @@ class StaffFlightListCreateView(generics.ListCreateAPIView):
 
 
 class StaffFlightCancelView(APIView):
-    """Supervisor action to cancel a flight, refund paid bookings to customer balance, and email passengers."""
+    """Supervisor action to cancel a flight in REFUND (default) or PASSENGER_CHOICE mode."""
 
     permission_classes = [IsSupervisor]
 
     def post(self, request, pk):
+        resolution_mode = str(request.data.get("resolution_mode") or "REFUND").strip().upper()
         try:
-            result = cancel_flight_and_refund(pk)
+            result = cancel_flight_and_refund(pk, resolution_mode=resolution_mode)
         except FlightAlreadyCancelledError as exc:
             return Response({"detail": str(exc)}, status=status.HTTP_400_BAD_REQUEST)
 
@@ -317,6 +318,8 @@ class StaffFlightCancelView(APIView):
             {
                 "flight": FlightListSerializer(result.flight).data,
                 "refunded_bookings": result.refunded_bookings,
+                "disrupted_tickets": result.disrupted_tickets,
+                "resolution_mode": result.resolution_mode,
             },
             status=status.HTTP_200_OK,
         )

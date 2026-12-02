@@ -18,7 +18,7 @@ from apps.integrations.idempotency import idempotent_endpoint
 from apps.integrations.metrics import BOOKINGS_CREATED_TOTAL
 from apps.integrations.pagination import OptionalPageNumberPagination
 
-from .models import Booking, BookingStatus, Discount, Ticket, TicketStatus
+from .models import Booking, BookingStatus, Discount, DisruptionResolution, Ticket, TicketStatus
 from .serializers import (
     BookingCreateSerializer,
     BookingSerializer,
@@ -27,7 +27,13 @@ from .serializers import (
     StaffGateBoardSerializer,
     TicketSerializer,
 )
-from .services import create_booking, online_check_in, staff_board_passenger, staff_check_in
+from .services import (
+    claim_disrupted_ticket_refund,
+    create_booking,
+    online_check_in,
+    staff_board_passenger,
+    staff_check_in,
+)
 from .tokens import can_access_booking, make_booking_access_token
 
 BOARDING_PASS_ALLOWED_STATUSES = frozenset(
@@ -201,12 +207,35 @@ class CabinetOnlineCheckInView(APIView):
         return Response(TicketSerializer(ticket).data, status=status.HTTP_200_OK)
 
 
+class CabinetClaimDisruptionRefundView(APIView):
+    """Self-service endpoint allowing a passenger to claim a 100% leg refund for a DISRUPTED ticket."""
+
+    permission_classes = [IsAuthenticated]
+
+    @idempotent_endpoint
+    def post(self, request, ticket_code: str):
+        ticket, refund_amount, refund_destination = claim_disrupted_ticket_refund(
+            ticket_code=ticket_code, actor=request.user
+        )
+        ticket = _ticket_queryset().get(pk=ticket.pk)
+        return Response(
+            {
+                "ticket": TicketSerializer(ticket).data,
+                "refund_amount": str(refund_amount),
+                "refund_destination": refund_destination,
+            },
+            status=status.HTTP_200_OK,
+        )
+
+
 class CabinetBoardingPassPdfView(APIView):
     """Download a printable PDF boarding pass with embedded QR code for a paid, active owned ticket."""
 
     permission_classes = [IsAuthenticated]
 
     def get(self, request, ticket_code: str):
+        from decimal import Decimal
+
         from .pdf import generate_boarding_pass_pdf
 
         ticket = get_object_or_404(
@@ -214,10 +243,12 @@ class CabinetBoardingPassPdfView(APIView):
             ticket_code=ticket_code.strip().upper(),
             booking__user=request.user,
         )
-        # M-5: Refuse boarding pass generation for unpaid RESERVED, CANCELLED tickets or cancelled flights
+        # M-5: Refuse boarding pass generation for unpaid RESERVED, DISRUPTED, CANCELLED, or refunded tickets
         if (
-            ticket.booking.status != BookingStatus.PAID
+            ticket.booking.status not in (BookingStatus.PAID, BookingStatus.PARTIALLY_CANCELLED)
             or ticket.status not in BOARDING_PASS_ALLOWED_STATUSES
+            or ticket.disruption_resolution != DisruptionResolution.NONE
+            or ticket.refunded_amount > Decimal("0.00")
             or ticket.flight.status == FlightStatus.CANCELLED
         ):
             return Response(

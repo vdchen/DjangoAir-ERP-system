@@ -309,7 +309,7 @@ def test_domain_bugs_roundtrip_cancel_expired_miles_promo_freeze_analytics_and_c
     assert profile.balance == Decimal("700.00")
 
     booking_obj = Booking.objects.get(booking_reference=rt.data["booking_reference"])
-    assert booking_obj.status == BookingStatus.PAID
+    assert booking_obj.status == BookingStatus.PARTIALLY_CANCELLED
     out_tkt = booking_obj.tickets.get(flight=outbound)
     ret_tkt = booking_obj.tickets.get(flight=ret_flight)
     assert out_tkt.status == TicketStatus.CANCELLED
@@ -404,5 +404,6 @@ def test_domain_bugs_roundtrip_cancel_expired_miles_promo_freeze_analytics_and_c
     gross = Decimal(stats["kpis"]["gross_revenue"])
     refunded = Decimal(stats["kpis"]["refunded_amount"])
     net = Decimal(stats["kpis"]["net_revenue"])
-    assert refunded == Decimal("100.00")
+    # $200.00 partial refund from round-trip outbound cancellation + $100.00 full refund = $300.00
+    assert refunded == Decimal("300.00")
     assert net == gross - refunded

@@ -72,13 +72,21 @@
               </span>
             </td>
             <td>
-              <button
-                v-if="f.status === 'SCHEDULED'"
-                class="btn btn-outline-danger btn-sm"
-                @click="$emit('cancel-flight', f)"
-              >
-                Cancel
-              </button>
+              <div v-if="f.status === 'SCHEDULED'" class="d-flex gap-1">
+                <button
+                  class="btn btn-outline-danger btn-sm"
+                  @click="$emit('cancel-flight', f, 'REFUND')"
+                >
+                  Cancel
+                </button>
+                <button
+                  class="btn btn-outline-warning btn-sm"
+                  title="Mark paid tickets DISRUPTED so passengers choose $0 rebooking or 100% refund"
+                  @click="$emit('cancel-flight', f, 'PASSENGER_CHOICE')"
+                >
+                  Disrupt
+                </button>
+              </div>
             </td>
           </tr>
         </tbody>

@@ -21,6 +21,7 @@ class ProposalStatus(models.TextChoices):
     PENDING_CONFIRMATION = "PENDING_CONFIRMATION", "Pending Confirmation"
     CONFIRMED = "CONFIRMED", "Confirmed"
     REJECTED = "REJECTED", "Rejected"
+    SUPERSEDED = "SUPERSEDED", "Superseded"
 
 
 class RebookingProposal(models.Model):

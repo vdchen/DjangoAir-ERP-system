@@ -3,7 +3,7 @@ from decimal import Decimal
 from django.utils import timezone
 
 from apps.accounts.models import User, UserRole
-from apps.bookings.models import BookingStatus, Ticket, TicketStatus
+from apps.bookings.models import BookingStatus, DisruptionResolution, Ticket, TicketStatus
 from apps.flights.models import Flight, FlightStatus
 from apps.payments.models import PaymentStatus
 
@@ -11,18 +11,17 @@ from .models import ProposalStatus, RebookingProposal
 from .rag import get_policy_kb
 
 # OpenAI / Gemini compatible JSON-schema declarations for read-only Copilot tools.
-# Security invariants (C-2):
-# - NONE of these tools mutate bookings, tickets, or balances.
-# - find_alternative_flights accepts ONLY ticket_code; route, cabin, original fare, and
-#   involuntary waiver eligibility are derived 100% server-side from PostgreSQL.
+# Security invariant (C-2): NONE of these tools mutate bookings/balances, and NONE accept
+# LLM-supplied fares, routes, cabin classes, or fee-waiver booleans — everything is computed
+# strictly from server-side PostgreSQL state for the authenticated passenger's ticket.
 COPILOT_TOOL_SCHEMAS: list[dict] = [
     {
         "type": "function",
         "function": {
             "name": "lookup_passenger_tickets",
             "description": (
-                "Inspect the authenticated passenger's eligible paid/disrupted tickets, "
-                "flight statuses, routes, cabin classes, and base fares."
+                "Inspect the authenticated passenger's eligible tickets, flight statuses "
+                "(including DISRUPTED/CANCELLED), routes, cabin classes, and base fares."
             ),
             "parameters": {
                 "type": "object",
@@ -40,15 +39,15 @@ COPILOT_TOOL_SCHEMAS: list[dict] = [
         "function": {
             "name": "find_alternative_flights",
             "description": (
-                "Search scheduled DjangoAir flights on the exact same route and cabin class "
-                "for an eligible ticket code. Fare difference and waiver status are computed server-side."
+                "Find scheduled DjangoAir flights on the same route and same cabin class "
+                "for an eligible ticket_code. Fares and involuntary waivers are computed server-side."
             ),
             "parameters": {
                 "type": "object",
                 "properties": {
                     "ticket_code": {
                         "type": "string",
-                        "description": "Eligible ticket code to find same-route, same-cabin alternatives for.",
+                        "description": "The passenger's ticket code to find alternatives for.",
                     }
                 },
                 "required": ["ticket_code"],
@@ -81,23 +80,54 @@ def is_supervisor_user(user: User) -> bool:
 
 
 def classify_ticket_rebooking_eligibility(ticket: Ticket) -> tuple[bool, bool, str]:
-    """Return (eligible, is_involuntary, reason) enforcing C-1 paid-only and single-use invariants."""
-    if RebookingProposal.objects.filter(
-        original_ticket=ticket, status=ProposalStatus.CONFIRMED
-    ).exists():
+    """Return `(is_eligible, is_involuntary, reason)` for a ticket under strict airline rules.
+
+    - Already-refunded tickets are PERMANENTLY ineligible for complimentary rebooking (zero double-dip).
+    - Already-rebooked tickets (or tickets with a CONFIRMED RebookingProposal) cannot be rebooked again.
+    - Involuntary `$0` waiver applies ONLY to `DISRUPTED` paid tickets on a `CANCELLED` flight awaiting choice.
+    - Voluntary changes apply ONLY to active `PAID`/`CHECKED_IN` tickets on `SCHEDULED` flights.
+    """
+    if (
+        ticket.disruption_resolution == DisruptionResolution.REFUNDED
+        or ticket.refunded_amount > Decimal("0.00")
+    ):
+        return (
+            False,
+            False,
+            "This ticket has already been refunded and is not eligible for complimentary rebooking. "
+            "You may purchase a new flight instead.",
+        )
+
+    if (
+        ticket.disruption_resolution == DisruptionResolution.REBOOKED
+        or ticket.rebooked_to_booking_id is not None
+        or RebookingProposal.objects.filter(
+            original_ticket=ticket, status=ProposalStatus.CONFIRMED
+        ).exists()
+    ):
         return False, False, "This ticket has already been rebooked."
 
-    # Involuntary disruption: flight was cancelled by airline AND the booking was actually paid/refunded
+    if ticket.status == TicketStatus.BOARDED:
+        return False, False, "Boarded tickets cannot be rebooked."
+
+    # Involuntary disruption: ticket is DISRUPTED on a CANCELLED flight, paid, and NOT refunded
     if ticket.flight.status == FlightStatus.CANCELLED:
+        if ticket.status != TicketStatus.DISRUPTED:
+            return (
+                False,
+                False,
+                "This cancelled-flight ticket is not in DISRUPTED passenger-choice status "
+                "(it may already have been refunded or was never paid).",
+            )
         was_paid = ticket.booking.payments.filter(
-            status__in=[PaymentStatus.SUCCEEDED, PaymentStatus.REFUNDED]
+            status__in=[PaymentStatus.SUCCEEDED, PaymentStatus.PARTIALLY_REFUNDED]
         ).exists()
         if not was_paid:
             return False, False, "Unpaid bookings on cancelled flights are not eligible for rebooking."
         return True, True, ""
 
-    # Voluntary change: booking MUST be PAID and ticket MUST be active (PAID or CHECKED_IN) on a SCHEDULED flight
-    if ticket.booking.status != BookingStatus.PAID:
+    # Voluntary change: booking MUST be PAID or PARTIALLY_CANCELLED and ticket active on SCHEDULED flight
+    if ticket.booking.status not in (BookingStatus.PAID, BookingStatus.PARTIALLY_CANCELLED):
         return False, False, "Only PAID bookings are eligible for Copilot rebooking."
     if ticket.status not in (TicketStatus.PAID, TicketStatus.CHECKED_IN):
         return (
@@ -120,6 +150,24 @@ def _authorized_tickets_queryset(user: User):
     return qs
 
 
+def inspect_ticket_ineligibility(user: User, ticket_code: str | None = None) -> str | None:
+    """Return a clear explanation if the user has a ticket that is ineligible (e.g., already refunded)."""
+    qs = _authorized_tickets_queryset(user).order_by("-flight__departure_time")
+    if ticket_code:
+        t = qs.filter(ticket_code=ticket_code.strip().upper()).first()
+        if t is None:
+            return None
+        eligible, _inv, reason = classify_ticket_rebooking_eligibility(t)
+        return None if eligible else reason
+
+    # If user has no eligible tickets, surface the reason on their most recent ticket (e.g. refunded)
+    latest = qs.first()
+    if latest is None:
+        return None
+    eligible, _inv, reason = classify_ticket_rebooking_eligibility(latest)
+    return None if eligible else reason
+
+
 def tool_lookup_passenger_tickets(user: User, ticket_code: str | None = None) -> list[dict]:
     qs = _authorized_tickets_queryset(user).order_by("-flight__departure_time")
     if ticket_code:
@@ -138,6 +186,9 @@ def tool_lookup_passenger_tickets(user: User, ticket_code: str | None = None) ->
                 "booking_status": t.booking.status,
                 "owner_user_id": str(t.booking.user_id),
                 "ticket_status": t.status,
+                "disruption_resolution": t.disruption_resolution,
+                "refunded_amount": str(t.refunded_amount),
+                "rebooked_to_booking_id": str(t.rebooked_to_booking_id) if t.rebooked_to_booking_id else None,
                 "flight_id": str(t.flight.id),
                 "flight_number": t.flight.flight_number,
                 "flight_status": t.flight.status,
@@ -191,7 +242,7 @@ def tool_find_alternative_flights_for_ticket(*, user: User, ticket_code: str) ->
 
     for flight in flights:
         avail_list = flight.seat_availability()
-        # Same-cabin invariant (policies/disruption_and_rebooking.md): NEVER silently upgrade to Business/First at $0
+        # Same-cabin invariant: NEVER silently upgrade to Business/First at $0
         preferred = next(
             (
                 s
@@ -241,7 +292,6 @@ def execute_copilot_tool(name: str, arguments: dict, *, user: User) -> dict:
         tickets = tool_lookup_passenger_tickets(user, ticket_code=arguments.get("ticket_code"))
         return {"tickets": tickets}
     if name == "find_alternative_flights":
-        # Ignore any LLM-injected origin_code / seat_type_code / original_fare / involuntary_cancellation
         alts = tool_find_alternative_flights_for_ticket(
             user=user,
             ticket_code=str(arguments.get("ticket_code", "")),

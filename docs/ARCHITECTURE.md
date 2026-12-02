@@ -1,8 +1,8 @@
-# DjangoAir ERP System — Architecture & Module Decomposition (`v1.3.0`)
+# DjangoAir ERP System — Architecture & Module Decomposition (`v1.3.1`)
 
 ## 1. Architectural Overview
 
-**DjangoAir** is an enterprise Airline Management ERP platform uniting passenger-facing booking, PCI-DSS SAQ-A Stripe Elements payment processing, Personal Cabinet self-service, an AI Disruption & Rebooking Copilot, GDPR Privacy & Data Governance, Frequent-Flyer Loyalty, role-governed airport staff operations, crew & maintenance compliance, asynchronous notifications, and hardened real-time WebSocket & webhook companion services.
+**DjangoAir** is an enterprise Airline Management ERP platform uniting passenger-facing booking, PCI-DSS SAQ-A Stripe Elements payment processing & real async Stripe refunds, Personal Cabinet self-service, an AI Disruption & Rebooking Copilot, GDPR Privacy & Data Governance, Frequent-Flyer Loyalty, role-governed airport staff operations, crew & maintenance compliance, asynchronous notifications, and hardened real-time WebSocket & webhook companion services.
 
 ```mermaid
 flowchart LR
@@ -36,10 +36,10 @@ All business services (`services.py`, `oauth.py`, `agent.py`) are decoupled from
 | :--- | :--- | :--- |
 | **`accounts`** | Custom email-based authentication, rotating blacklisted JWTs (`15m`/`7d`), password reset/change, local JWKS Google OAuth2 + explicit account linking (`/auth/google/link/`), customer balance, and ascending Staff RBAC (`Gate` < `Check-in` < `Supervisor`). | `User`, `CustomerProfile`, `SocialAccount` |
 | **`fleet`** | Airline physical assets, operational status (`ACTIVE`/`MAINTENANCE`/`GROUNDED`), and cabin capacity configurations. | `Airport`, `Airplane`, `SeatType`, `AirplaneSeatConfig` |
-| **`flights`** | One-way & round-trip flight schedules, SQL-filtered availability search, Redis Lua TTL seat holds, options, Supervisor analytics, and dev-only seeding. | `Flight`, `Option` |
-| **`bookings`** | Canonical `select_for_update(of=("self",))` seat reservation, 48-bit booking/ticket codes, signed guest `access_token`, Redis-cached QR boarding-pass PDFs, prorated round-trip cancellation, online & counter check-in, and gate boarding with grounded-aircraft guard. | `Booking`, `Passenger`, `Ticket`, `TicketOption`, `Discount` |
-| **`payments`** | PCI-DSS SAQ-A Stripe Elements (`PaymentIntent`) & dev Emulated gateway, 3-phase lock-free card settlement, ledgered idempotent balance top-ups, verified Stripe webhook state machine, and itemized PDF invoices. | `Payment` |
-| **`copilot`** | Policy RAG + Pydantic v2 structured output + server-authoritative paid-only single-use HITL rebooking (with Q4 involuntary balance debit-back, 25s wall-clock budget, GDPR AI consent, and 26-case CI eval gate). | `RebookingProposal` |
+| **`flights`** | One-way & round-trip flight schedules, SQL-filtered availability search, Redis Lua TTL seat holds, options, Supervisor analytics (with partial/full refund accounting), and `REFUND`/`PASSENGER_CHOICE` disruption cancellation. | `Flight`, `Option` |
+| **`bookings`** | Canonical `select_for_update(of=("self",))` seat reservation, 48-bit booking/ticket codes, signed guest `access_token`, Redis-cached QR boarding-pass PDFs, `PARTIALLY_CANCELLED` round-trip & `DISRUPTED` resolution tracking (`claim-refund`), online & counter check-in, and gate boarding with grounded-aircraft guard. | `Booking`, `Passenger`, `Ticket`, `TicketOption`, `Discount` |
+| **`payments`** | PCI-DSS SAQ-A Stripe Elements (`PaymentIntent`) & dev Emulated gateway, 3-phase lock-free card settlement, real async `stripe.Refund.create` via `PaymentRefund` ledger + Celery retry beat, verified Stripe webhook state machine (`charge.refunded`/`refund.updated` + crash recovery), ledgered balance top-ups, and itemized PDF invoices. | `Payment`, `PaymentRefund` |
+| **`copilot`** | BM25 + stemming Policy RAG + Pydantic v2 structured output + defense-in-depth guardrails (Unicode normalization, XML untrusted-input isolation, multi-currency & secret leak verifier) + paid-only deduplicated HITL rebooking (mutually exclusive with refund; deterministic local fallback vs live `gemini`/`openai`; 36-case non-circular CI eval gate). | `RebookingProposal` |
 | **`crew`** | Pilot & cabin-crew roster, aircraft type-rating validation, 10-hour minimum rest enforcement, and active-role partial unique constraints. | `CrewMember`, `FlightCrewAssignment` |
 | **`maintenance`** | Aircraft inspection/repair logs with canonical `Airplane -> MaintenanceLog` lock order and automatic AOG grounding / flight-scheduling blocks. | `MaintenanceLog` |
 | **`loyalty`** | Frequent-Flyer SkyMiles ledger (`BRONZE`–`PLATINUM`), miles accrual/redemption, expiry, and authenticated tier-gated promos. | `LoyaltyAccount`, `MilesTransaction` |
