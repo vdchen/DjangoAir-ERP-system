@@ -1,6 +1,6 @@
 from datetime import timedelta
 from decimal import Decimal
-from unittest.mock import MagicMock, patch
+from unittest.mock import patch
 
 import pytest
 import requests
@@ -79,10 +79,11 @@ def test_google_oauth_negative_and_error_paths(api_client, users):
         )
         assert no_client.status_code == 400
 
-    # Real tokeninfo network error, HTTP 400, and unverified email
+    # Real JWKS verification error, invalid token, and unverified email
     with override_settings(GOOGLE_OAUTH_CLIENT_ID="valid-client-id"):
         with patch(
-            "apps.accounts.oauth.requests.get", side_effect=requests.RequestException("timeout")
+            "apps.accounts.oauth.google_id_token.verify_oauth2_token",
+            side_effect=RuntimeError("jwks timeout"),
         ):
             net_err = api_client.post(
                 "/api/v1/auth/google/", {"id_token": "some-jwt"}, format="json"
@@ -90,21 +91,25 @@ def test_google_oauth_negative_and_error_paths(api_client, users):
             assert net_err.status_code == 401
 
         with patch(
-            "apps.accounts.oauth.requests.get", return_value=MagicMock(status_code=400)
+            "apps.accounts.oauth.google_id_token.verify_oauth2_token",
+            side_effect=ValueError("Token expired"),
         ):
             bad_tok = api_client.post(
                 "/api/v1/auth/google/", {"id_token": "expired-jwt"}, format="json"
             )
             assert bad_tok.status_code == 401
 
-        unverified_resp = MagicMock(status_code=200)
-        unverified_resp.json.return_value = {
+        unverified_payload = {
+            "iss": "https://accounts.google.com",
             "sub": "uid-1",
             "aud": "valid-client-id",
             "email": "unverified@gmail.com",
-            "email_verified": "false",
+            "email_verified": False,
         }
-        with patch("apps.accounts.oauth.requests.get", return_value=unverified_resp):
+        with patch(
+            "apps.accounts.oauth.google_id_token.verify_oauth2_token",
+            return_value=unverified_payload,
+        ):
             unv = api_client.post(
                 "/api/v1/auth/google/", {"id_token": "unverified-jwt"}, format="json"
             )

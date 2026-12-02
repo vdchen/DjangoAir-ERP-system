@@ -1,4 +1,4 @@
-from unittest.mock import MagicMock, patch
+from unittest.mock import patch
 
 import pytest
 from django.core import mail
@@ -43,19 +43,35 @@ def test_google_oauth_config_and_dev_mock_signup_and_linking(api_client, users):
     assert again.status_code == 200
     assert again.data["created"] is False
 
-    # 3. Existing email customer links seamlessly without duplicating User
-    link_resp = api_client.post(
+    # 3. Unauthenticated Google login matching an existing password account is refused (409 OWASP H-5)
+    conflict_resp = api_client.post(
         "/api/v1/auth/google/",
         {"dev_mock": True, "email": users["customer"].email},
         format="json",
     )
-    assert link_resp.status_code == 200
-    assert link_resp.data["created"] is False
+    assert conflict_resp.status_code == 409
     assert User.objects.filter(email=users["customer"].email).count() == 1
+
+    # 4. Authenticated customer can explicitly link Google from Personal Cabinet
+    from rest_framework_simplejwt.tokens import RefreshToken
+
+    cust_token = str(RefreshToken.for_user(users["customer"]).access_token)
+    api_client.credentials(HTTP_AUTHORIZATION=f"Bearer {cust_token}")
+    link_resp = api_client.post(
+        "/api/v1/auth/google/link/",
+        {"dev_mock": True, "email": users["customer"].email},
+        format="json",
+    )
+    api_client.credentials()
+    assert link_resp.status_code == 200
+    assert "GOOGLE" in link_resp.data["user"]["social_providers"]
 
 
 @pytest.mark.django_db
-@override_settings(GOOGLE_OAUTH_DEV_MOCK_ENABLED=False, GOOGLE_OAUTH_CLIENT_ID="test-client-id.apps.googleusercontent.com")
+@override_settings(
+    GOOGLE_OAUTH_DEV_MOCK_ENABLED=False,
+    GOOGLE_OAUTH_CLIENT_ID="test-client-id.apps.googleusercontent.com",
+)
 def test_google_oauth_real_tokeninfo_and_mock_blocked_in_prod(api_client):
     # Dev mock must be rejected when disabled
     blocked = api_client.post(
@@ -65,18 +81,20 @@ def test_google_oauth_real_tokeninfo_and_mock_blocked_in_prod(api_client):
     )
     assert blocked.status_code in (401, 403)
 
-    # Real tokeninfo verification succeeds with valid audience & verified email
-    mock_resp = MagicMock()
-    mock_resp.status_code = 200
-    mock_resp.json.return_value = {
+    # Real local JWKS verification succeeds with valid issuer, audience & verified email
+    valid_payload = {
+        "iss": "https://accounts.google.com",
         "sub": "google-uid-99999",
         "aud": "test-client-id.apps.googleusercontent.com",
         "email": "verified.user@gmail.com",
-        "email_verified": "true",
+        "email_verified": True,
         "given_name": "Linus",
         "family_name": "Torvalds",
     }
-    with patch("apps.accounts.oauth.requests.get", return_value=mock_resp):
+    with patch(
+        "apps.accounts.oauth.google_id_token.verify_oauth2_token",
+        return_value=valid_payload,
+    ):
         ok = api_client.post(
             "/api/v1/auth/google/",
             {"id_token": "real-signed-google-jwt"},
@@ -87,21 +105,36 @@ def test_google_oauth_real_tokeninfo_and_mock_blocked_in_prod(api_client):
     assert ok.data["created"] is True
 
     # Audience mismatch is rejected
-    bad_resp = MagicMock()
-    bad_resp.status_code = 200
-    bad_resp.json.return_value = {
+    bad_payload = {
+        "iss": "https://accounts.google.com",
         "sub": "google-uid-other",
         "aud": "wrong-client-id",
         "email": "bad@gmail.com",
-        "email_verified": "true",
+        "email_verified": True,
     }
-    with patch("apps.accounts.oauth.requests.get", return_value=bad_resp):
+    with patch(
+        "apps.accounts.oauth.google_id_token.verify_oauth2_token",
+        return_value=bad_payload,
+    ):
         rejected = api_client.post(
             "/api/v1/auth/google/",
             {"id_token": "tampered-jwt"},
             format="json",
         )
     assert rejected.status_code == 401
+
+    # Invalid issuer is rejected
+    bad_iss = {**valid_payload, "iss": "https://evil.example.com", "sub": "google-uid-evil"}
+    with patch(
+        "apps.accounts.oauth.google_id_token.verify_oauth2_token",
+        return_value=bad_iss,
+    ):
+        bad_iss_resp = api_client.post(
+            "/api/v1/auth/google/",
+            {"id_token": "wrong-iss-jwt"},
+            format="json",
+        )
+    assert bad_iss_resp.status_code == 401
 
 
 @pytest.mark.django_db

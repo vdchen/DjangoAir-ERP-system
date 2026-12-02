@@ -1,14 +1,20 @@
+import json
 from datetime import timedelta
+from typing import Any
 
 from django.db import transaction
+from django.db.models import Q
 from django.utils import timezone
 from rest_framework import status
 
-from apps.accounts.models import CustomerProfile, SocialAccount, User
+from apps.accounts.models import CustomerProfile, SocialAccount, User, UserRole
+from apps.accounts.tokens import blacklist_all_user_tokens
 from apps.bookings.models import Booking, Passenger
 from apps.copilot.models import RebookingProposal
 from apps.integrations.events import publish_domain_event
-from apps.integrations.models import IdempotencyRecord
+from apps.integrations.metrics import GDPR_REQUESTS_TOTAL
+from apps.integrations.models import IdempotencyRecord, OutboxEvent, WebhookDelivery
+from apps.loyalty.models import LoyaltyAccount, MilesTransaction
 from apps.notifications.models import EmailLog
 from apps.payments.models import Payment
 
@@ -22,12 +28,65 @@ from .models import (
 
 CURRENT_PRIVACY_POLICY_VERSION = "2026.1"
 
+_PII_PAYLOAD_KEYS = frozenset(
+    {
+        "email",
+        "contact_email",
+        "recipient",
+        "first_name",
+        "last_name",
+        "full_name",
+        "passenger_name",
+        "passenger",
+        "passengers",
+        "document_number",
+        "passport",
+        "passport_number",
+        "date_of_birth",
+        "dob",
+        "phone",
+        "ip_address",
+        "user_agent",
+    }
+)
+
 
 class PrivacyActionError(Exception):
     def __init__(self, detail: str, *, status_code: int = status.HTTP_400_BAD_REQUEST):
         super().__init__(detail)
         self.detail = detail
         self.status_code = status_code
+
+
+def _redact_payload_for_erasure(value: Any, needles: set[str], anon_email: str) -> Any:
+    """Recursively scrub user-identifying fields and string occurrences from JSON payloads."""
+    if isinstance(value, str):
+        lowered = value.lower()
+        for needle in needles:
+            if needle and needle in lowered:
+                return "[REDACTED_BY_GDPR_ERASURE]"
+        return value
+    if isinstance(value, dict):
+        result: dict[Any, Any] = {}
+        for k, v in value.items():
+            key_lower = str(k).lower()
+            if key_lower in ("email", "contact_email", "recipient"):
+                result[k] = anon_email
+            elif key_lower in _PII_PAYLOAD_KEYS:
+                result[k] = "[REDACTED_BY_GDPR_ERASURE]"
+            else:
+                result[k] = _redact_payload_for_erasure(v, needles, anon_email)
+        return result
+    if isinstance(value, list):
+        return [_redact_payload_for_erasure(item, needles, anon_email) for item in value]
+    return value
+
+
+def _payload_matches_user(payload: Any, markers: set[str]) -> bool:
+    if not markers:
+        return False
+    serialized = json.dumps(payload, default=str).lower()
+    return any(marker in serialized for marker in markers if marker)
 
 
 def get_latest_consents(user: User) -> dict[str, dict]:
@@ -51,6 +110,16 @@ def get_latest_consents(user: User) -> dict[str, dict]:
                 "recorded_at": None,
             }
     return latest
+
+
+def has_active_consent(user: User, consent_type: str) -> bool:
+    """Return True if the user's latest consent entry for `consent_type` is granted."""
+    latest = (
+        ConsentRecord.objects.filter(user=user, consent_type=consent_type)
+        .order_by("-recorded_at")
+        .first()
+    )
+    return bool(latest and latest.granted)
 
 
 def record_consent(
@@ -85,6 +154,28 @@ def export_user_personal_data(user: User) -> tuple[dict, DataSubjectRequest]:
         )
     )
 
+    loyalty_export: dict[str, Any] | None = None
+    if profile:
+        loyalty_acct = LoyaltyAccount.objects.filter(customer_profile=profile).first()
+        if loyalty_acct:
+            miles_txs = [
+                {
+                    "id": str(tx.id),
+                    "tx_type": tx.tx_type,
+                    "miles": tx.miles,
+                    "booking_id": str(tx.booking_id) if tx.booking_id else None,
+                    "description": tx.description,
+                    "created_at": tx.created_at.isoformat(),
+                }
+                for tx in MilesTransaction.objects.filter(account=loyalty_acct)
+            ]
+            loyalty_export = {
+                "tier": loyalty_acct.tier,
+                "miles_balance": loyalty_acct.miles_balance,
+                "lifetime_miles": loyalty_acct.lifetime_miles,
+                "transactions": miles_txs,
+            }
+
     bookings_qs = (
         Booking.objects.filter(user=user)
         .select_related("discount")
@@ -97,8 +188,11 @@ def export_user_personal_data(user: User) -> tuple[dict, DataSubjectRequest]:
     )
     bookings_export = []
     booking_ids = []
+    contact_emails = {user.email.strip().lower()}
     for booking in bookings_qs:
         booking_ids.append(booking.id)
+        if booking.contact_email:
+            contact_emails.add(booking.contact_email.strip().lower())
         tickets_export = [
             {
                 "ticket_code": t.ticket_code,
@@ -130,6 +224,8 @@ def export_user_personal_data(user: User) -> tuple[dict, DataSubjectRequest]:
                 "status": booking.status,
                 "subtotal_amount": str(booking.subtotal_amount),
                 "discount_amount": str(booking.discount_amount),
+                "miles_redeemed": booking.miles_redeemed,
+                "miles_discount_amount": str(booking.miles_discount_amount),
                 "total_amount": str(booking.total_amount),
                 "created_at": booking.created_at.isoformat(),
                 "tickets": tickets_export,
@@ -163,6 +259,9 @@ def export_user_personal_data(user: User) -> tuple[dict, DataSubjectRequest]:
         for prop in RebookingProposal.objects.filter(user=user)
     ]
 
+    email_q = Q()
+    for addr in contact_emails:
+        email_q |= Q(recipient__iexact=addr)
     emails_export = [
         {
             "recipient": e.recipient,
@@ -171,11 +270,11 @@ def export_user_personal_data(user: User) -> tuple[dict, DataSubjectRequest]:
             "status": e.status,
             "sent_at": e.sent_at.isoformat(),
         }
-        for e in EmailLog.objects.filter(recipient__iexact=user.email)
+        for e in EmailLog.objects.filter(email_q)
     ]
 
     bundle = {
-        "schema_version": "1.0",
+        "schema_version": "1.1",
         "exported_at": timezone.now().isoformat(),
         "policy_version": CURRENT_PRIVACY_POLICY_VERSION,
         "account": {
@@ -196,6 +295,7 @@ def export_user_personal_data(user: User) -> tuple[dict, DataSubjectRequest]:
             if profile
             else None
         ),
+        "loyalty": loyalty_export,
         "social_accounts": [
             {
                 "provider": s["provider"],
@@ -231,8 +331,12 @@ def export_user_personal_data(user: User) -> tuple[dict, DataSubjectRequest]:
             "payments_count": len(payments_export),
             "consents_count": len(consents),
             "emails_count": len(emails_export),
+            "loyalty_transactions_count": (
+                len(loyalty_export["transactions"]) if loyalty_export else 0
+            ),
         },
     )
+    GDPR_REQUESTS_TOTAL.labels(request_type=DataSubjectRequestType.ACCESS_EXPORT).inc()
     return bundle, dsar
 
 
@@ -240,12 +344,14 @@ def export_user_personal_data(user: User) -> tuple[dict, DataSubjectRequest]:
 def erase_user_personal_data(*, user: User, confirm_email: str) -> DataSubjectRequest:
     """GDPR Article 17 Right to Erasure via irreversible PII anonymization.
 
-    Preserves financial Booking & Payment accounting records (on_delete=PROTECT)
-    while scrubbing all personally identifiable fields.
+    Preserves financial Booking & Payment accounting records while scrubbing all
+    personally identifiable fields across User, CustomerProfile, Passenger,
+    ConsentRecord, EmailLog, RebookingProposal, IdempotencyRecord, OutboxEvent,
+    and WebhookDelivery.
     """
-    if user.is_superuser:
+    if user.is_superuser or user.is_staff or user.role != UserRole.CUSTOMER:
         raise PrivacyActionError(
-            "Superuser accounts cannot be self-erased via the customer GDPR endpoint.",
+            "Staff and superuser accounts cannot be self-erased via the customer GDPR endpoint.",
             status_code=status.HTTP_403_FORBIDDEN,
         )
 
@@ -255,16 +361,39 @@ def erase_user_personal_data(*, user: User, confirm_email: str) -> DataSubjectRe
             status_code=status.HTTP_400_BAD_REQUEST,
         )
 
-    original_email = user.email
+    original_email = user.email.strip().lower()
     anon_email = f"deleted-{str(user.id)[:8]}@anonymized.local"
 
-    # 1. Scrub User identity & disable authentication
+    # Capture all contact emails, booking references, and passenger markers BEFORE scrubbing
+    user_bookings = Booking.objects.filter(user=user)
+    booking_refs = set(user_bookings.values_list("booking_reference", flat=True))
+    booking_emails = {
+        e.strip().lower()
+        for e in user_bookings.values_list("contact_email", flat=True)
+        if e and e.strip()
+    }
+    all_emails = {original_email} | booking_emails
+    passengers_qs = Passenger.objects.filter(tickets__booking__user=user).distinct()
+    passenger_docs = {
+        doc.strip().lower()
+        for doc in passengers_qs.values_list("document_number", flat=True)
+        if doc and doc.strip()
+    }
+    pii_markers = {str(user.id).lower()} | all_emails | {r.lower() for r in booking_refs} | passenger_docs
+    pii_needles = all_emails | passenger_docs
+    if user.first_name.strip():
+        pii_needles.add(user.first_name.strip().lower())
+    if user.last_name.strip():
+        pii_needles.add(user.last_name.strip().lower())
+
+    # 1. Scrub User identity, revoke JWT refresh tokens & disable authentication
     user.email = anon_email
     user.first_name = ""
     user.last_name = ""
     user.is_active = False
     user.set_unusable_password()
     user.save(update_fields=["email", "first_name", "last_name", "is_active", "password"])
+    blacklist_all_user_tokens(user)
 
     # 2. Delete linked OAuth social accounts
     social_deleted, _ = SocialAccount.objects.filter(user=user).delete()
@@ -274,31 +403,72 @@ def erase_user_personal_data(*, user: User, confirm_email: str) -> DataSubjectRe
         phone="", passport_number=""
     )
 
-    # 4. Scrub Booking contact_email & Passenger PII (preserve financial Booking/Ticket/Payment rows)
-    user_bookings = Booking.objects.filter(user=user)
+    # 4. Scrub ConsentRecord technical PII (preserve consent audit grant/withdrawal facts)
+    consents_scrubbed = ConsentRecord.objects.filter(user=user).update(
+        ip_address=None, user_agent=""
+    )
+
+    # 5. Scrub Booking contact_email & Passenger PII (preserve financial Booking/Ticket/Payment rows)
     bookings_scrubbed = user_bookings.update(contact_email=anon_email)
-    passengers_scrubbed = Passenger.objects.filter(tickets__booking__user=user).distinct().update(
+    passengers_scrubbed = passengers_qs.update(
         first_name="Redacted",
         last_name="Passenger",
         document_number="REDACTED",
         date_of_birth=None,
     )
 
-    # 5. Scrub EmailLog PII for the original email address
-    emails_scrubbed = EmailLog.objects.filter(recipient__iexact=original_email).update(
+    # 6. Scrub EmailLog PII for account email AND all distinct booking contact emails
+    email_q = Q()
+    for addr in all_emails:
+        email_q |= Q(recipient__iexact=addr)
+    emails_scrubbed = EmailLog.objects.filter(email_q).update(
         recipient=anon_email,
         body_preview="[REDACTED_BY_GDPR_ERASURE]",
     )
 
-    # 6. Record immutable DSAR completion & emit domain event (no raw PII in payload!)
+    # 7. Scrub RebookingProposal free-text & tool traces
+    proposals_scrubbed = RebookingProposal.objects.filter(user=user).update(
+        rationale="[REDACTED_BY_GDPR_ERASURE]",
+        tool_trace=[],
+    )
+
+    # 8. Scrub IdempotencyRecord cached responses containing this user's PII
+    idempotency_scrubbed = 0
+    for rec in IdempotencyRecord.objects.all().only("id", "response_body"):
+        if _payload_matches_user(rec.response_body, pii_markers):
+            rec.response_body = {"detail": "[REDACTED_BY_GDPR_ERASURE]"}
+            rec.save(update_fields=["response_body"])
+            idempotency_scrubbed += 1
+
+    # 9. Scrub OutboxEvent & WebhookDelivery payloads referencing this user
+    outbox_scrubbed = 0
+    for ev in OutboxEvent.objects.all().only("id", "payload"):
+        if _payload_matches_user(ev.payload, pii_markers):
+            ev.payload = _redact_payload_for_erasure(ev.payload, pii_needles, anon_email)
+            ev.save(update_fields=["payload"])
+            outbox_scrubbed += 1
+
+    deliveries_scrubbed = 0
+    for dlv in WebhookDelivery.objects.all().only("id", "payload"):
+        if _payload_matches_user(dlv.payload, pii_markers):
+            dlv.payload = _redact_payload_for_erasure(dlv.payload, pii_needles, anon_email)
+            dlv.save(update_fields=["payload"])
+            deliveries_scrubbed += 1
+
+    # 10. Record immutable DSAR completion & emit domain event (no raw PII in payload!)
     now = timezone.now()
     summary = {
         "anonymized_email": anon_email,
         "social_accounts_deleted": social_deleted,
         "profiles_scrubbed": profiles_scrubbed,
+        "consents_scrubbed": consents_scrubbed,
         "bookings_scrubbed": bookings_scrubbed,
         "passengers_scrubbed": passengers_scrubbed,
         "emails_scrubbed": emails_scrubbed,
+        "proposals_scrubbed": proposals_scrubbed,
+        "idempotency_scrubbed": idempotency_scrubbed,
+        "outbox_scrubbed": outbox_scrubbed,
+        "deliveries_scrubbed": deliveries_scrubbed,
     }
     dsar = DataSubjectRequest.objects.create(
         user=user,
@@ -308,6 +478,7 @@ def erase_user_personal_data(*, user: User, confirm_email: str) -> DataSubjectRe
         completed_at=now,
         audit_summary=summary,
     )
+    GDPR_REQUESTS_TOTAL.labels(request_type=DataSubjectRequestType.ERASURE).inc()
     publish_domain_event(
         "privacy.user_erased",
         {

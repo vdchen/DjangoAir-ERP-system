@@ -1,9 +1,12 @@
+import ipaddress
+
 from rest_framework import generics, status
 from rest_framework.permissions import IsAuthenticated
 from rest_framework.response import Response
 from rest_framework.views import APIView
 
 from apps.accounts.models import UserRole
+from apps.integrations.pagination import OptionalPageNumberPagination
 
 from .models import DataSubjectRequest
 from .serializers import (
@@ -22,11 +25,34 @@ from .services import (
 )
 
 
+def _parse_valid_ip(candidate: str | None) -> str | None:
+    if not candidate:
+        return None
+    raw = candidate.strip()
+    if not raw:
+        return None
+    try:
+        return str(ipaddress.ip_address(raw))
+    except ValueError:
+        return None
+
+
 def _extract_client_ip(request) -> str | None:
-    forwarded = request.META.get("HTTP_X_FORWARDED_FOR")
+    """Safely extract and validate client IP without trusting spoofed leftmost X-Forwarded-For."""
+    # Prefer X-Real-IP set directly by trusted reverse proxy (Nginx sets $remote_addr)
+    real_ip = _parse_valid_ip(request.META.get("HTTP_X_REAL_IP"))
+    if real_ip:
+        return real_ip
+
+    # Otherwise prefer rightmost valid X-Forwarded-For hop (added by reverse proxy), then REMOTE_ADDR
+    forwarded = request.META.get("HTTP_X_FORWARDED_FOR", "")
     if forwarded:
-        return forwarded.split(",")[0].strip() or None
-    return request.META.get("REMOTE_ADDR") or None
+        for part in reversed(forwarded.split(",")):
+            parsed = _parse_valid_ip(part)
+            if parsed:
+                return parsed
+
+    return _parse_valid_ip(request.META.get("REMOTE_ADDR"))
 
 
 class PrivacyConsentsView(APIView):
@@ -102,6 +128,7 @@ class DataSubjectRequestListView(generics.ListAPIView):
 
     permission_classes = [IsAuthenticated]
     serializer_class = DataSubjectRequestSerializer
+    pagination_class = OptionalPageNumberPagination
 
     def get_queryset(self):
         qs = DataSubjectRequest.objects.all()
