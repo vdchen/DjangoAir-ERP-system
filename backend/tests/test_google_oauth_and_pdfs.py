@@ -196,8 +196,15 @@ def test_pdf_boarding_pass_invoice_and_email_attachments(
     denied = other_client.get(f"/api/v1/cabinet/tickets/{ticket_code}/boarding-pass.pdf")
     assert denied.status_code == 404
 
-    # Download Invoice PDF
-    inv_resp = api_client.get(f"/api/v1/payments/{payment_id}/invoice.pdf")
+    # Download Invoice PDF requires owner/staff or signed guest access_token (C-3)
+    assert api_client.get(f"/api/v1/payments/{payment_id}/invoice.pdf").status_code == 401
+    inv_resp = cust_client.get(f"/api/v1/payments/{payment_id}/invoice.pdf")
     assert inv_resp.status_code == 200
     assert inv_resp["Content-Type"] == "application/pdf"
     assert inv_resp.content.startswith(b"%PDF-")
+
+    inv_tok_resp = api_client.get(
+        f"/api/v1/payments/{payment_id}/invoice.pdf?access_token={pay_resp.data['access_token']}"
+    )
+    assert inv_tok_resp.status_code == 200
+    assert inv_tok_resp.content.startswith(b"%PDF-")

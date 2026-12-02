@@ -4,6 +4,9 @@ from rest_framework.response import Response
 from rest_framework.views import APIView
 
 from apps.accounts.models import UserRole
+from apps.integrations.pagination import OptionalPageNumberPagination
+from apps.privacy.models import ConsentType
+from apps.privacy.services import has_active_consent
 
 from .agent import (
     CopilotActionError,
@@ -42,6 +45,19 @@ class CopilotAssistView(APIView):
     throttle_scope = "copilot"
 
     def post(self, request):
+        # M-4: Enforce GDPR AI_COPILOT_PROCESSING consent before invoking Copilot
+        if not has_active_consent(request.user, ConsentType.AI_COPILOT_PROCESSING):
+            return Response(
+                {
+                    "detail": (
+                        "AI Copilot processing consent is required. "
+                        "Please grant AI_COPILOT_PROCESSING consent in your Privacy settings."
+                    ),
+                    "code": "copilot_consent_required",
+                },
+                status=status.HTTP_403_FORBIDDEN,
+            )
+
         serializer = CopilotAssistInputSerializer(data=request.data)
         serializer.is_valid(raise_exception=True)
         data = serializer.validated_data
@@ -86,6 +102,7 @@ class CopilotProposalListView(generics.ListAPIView):
 
     permission_classes = [IsAuthenticated]
     serializer_class = RebookingProposalSerializer
+    pagination_class = OptionalPageNumberPagination
 
     def get_queryset(self):
         qs = RebookingProposal.objects.select_related(

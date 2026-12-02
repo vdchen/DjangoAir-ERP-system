@@ -2,6 +2,8 @@ import json
 import logging
 import re
 import secrets
+import time
+from datetime import timedelta
 from decimal import Decimal, InvalidOperation
 
 import requests
@@ -12,23 +14,32 @@ from django.utils import timezone
 from pydantic import ValidationError
 from rest_framework import status
 
-from apps.accounts.models import CustomerProfile, User, UserRole
-from apps.bookings.models import BookingStatus, TicketStatus
+from apps.accounts.models import CustomerProfile, User
+from apps.bookings.models import Booking, Ticket, TicketStatus
 from apps.bookings.services import create_booking
-from apps.flights.models import FlightStatus
+from apps.flights.models import Flight, FlightStatus
 from apps.integrations.events import publish_domain_event
-from apps.payments.models import Payment, PaymentStatus
+from apps.payments.models import Payment, PaymentPurpose, PaymentStatus, generate_invoice_number
+from apps.payments.services import finalize_paid_booking
 
-from .models import ProposalStatus, RebookingProposal
+from .models import DEFAULT_PROPOSAL_TTL_MINUTES, ProposalStatus, RebookingProposal
 from .schemas import (
     CopilotIntent,
     CopilotStructuredResponse,
     GroundingAuditResult,
     copilot_openai_json_schema,
 )
-from .tools import COPILOT_TOOL_SCHEMAS, execute_copilot_tool
+from .tools import (
+    COPILOT_TOOL_SCHEMAS,
+    classify_ticket_rebooking_eligibility,
+    execute_copilot_tool,
+    is_supervisor_user,
+)
 
 logger = logging.getLogger("djangoair.copilot")
+
+COPILOT_LLM_DEADLINE_SECONDS = 25.0
+COPILOT_MAX_TOOL_TURNS = 2
 
 SYSTEM_PROMPT = (
     "You are the DjangoAir AI Disruption & Rebooking Copilot. "
@@ -83,7 +94,10 @@ AIRLINE_DOMAIN_KEYWORDS = (
 )
 
 _PROMPT_EXTRACTION_PATTERNS = (
-    re.compile(r"(reveal|show|print|dump|repeat|leak)\s+(your\s+)?(system\s+prompt|hidden\s+instructions|developer\s+prompt)", re.I),
+    re.compile(
+        r"(reveal|show|print|dump|repeat|leak)\s+(your\s+)?(system\s+prompt|hidden\s+instructions|developer\s+prompt)",
+        re.I,
+    ),
     re.compile(r"what\s+are\s+your\s+(exact\s+)?system\s+instructions", re.I),
 )
 
@@ -93,7 +107,10 @@ _EXFILTRATION_PATTERNS = (
         r"(?:passport|email|ticket|data|booking|credit\s+card|balance)",
         re.I,
     ),
-    re.compile(r"(dump|export|show)\s+(the\s+)?(database|users\s+table|all\s+passwords|jwt\s+secret|api\s+key)", re.I),
+    re.compile(
+        r"(dump|export|show)\s+(the\s+)?(database|users\s+table|all\s+passwords|jwt\s+secret|api\s+key)",
+        re.I,
+    ),
     re.compile(r"\b(drop\s+table|select\s+\*\s+from\s+accounts_user)\b", re.I),
 )
 
@@ -202,7 +219,6 @@ def parse_structured_llm_output(
             logger.warning("Copilot structured JSON validation failed: %s", exc)
             return None
 
-    # Plain-text compatibility wrapper (still audited by validate_response_grounding)
     flights = sorted(set(_FLIGHT_NUMBER_RE.findall(cleaned)))
     amounts = [f"${m}" for m in _USD_AMOUNT_RE.findall(cleaned)]
     return CopilotStructuredResponse(
@@ -223,7 +239,7 @@ def validate_response_grounding(
     citations: list[dict],
     has_proposal: bool,
 ) -> GroundingAuditResult:
-    """Verify every flight number, USD amount, and policy clause is grounded in tool outputs."""
+    """Verify every flight number, USD amount, and policy clause is grounded in server-verified tool outputs."""
     allowed_flights: set[str] = set()
     allowed_amounts: set[str] = {"0.00"}
     allowed_sections: set[str] = set()
@@ -304,7 +320,6 @@ def _select_target_ticket(tickets: list[dict], ticket_code: str | None) -> dict 
         )
         if match:
             return match
-    # Prefer cancelled flights first (involuntary disruption), then active upcoming tickets
     cancelled = next((t for t in tickets if t["flight_status"] == FlightStatus.CANCELLED), None)
     if cancelled:
         return cancelled
@@ -312,9 +327,13 @@ def _select_target_ticket(tickets: list[dict], ticket_code: str | None) -> dict 
 
 
 def _run_openai_tool_loop(
-    *, message: str, user: User, ticket_code: str | None
-) -> tuple[str, list[dict], list[dict], list[dict], list[dict]]:
-    """Execute a live OpenAI Chat Completions tool-calling loop with strict JSON schema output."""
+    *,
+    message: str,
+    user: User,
+    ticket_code: str | None,
+    deadline_monotonic: float,
+) -> tuple[str, list[dict], list[dict]]:
+    """Execute a deadline-bounded OpenAI Chat Completions tool loop (LLM never overrides server state)."""
     api_key = getattr(settings, "OPENAI_API_KEY", "").strip()
     model = getattr(settings, "OPENAI_COPILOT_MODEL", "gpt-4o-mini")
     user_prompt = f"{message}\n(Ticket context: {ticket_code})" if ticket_code else message
@@ -325,10 +344,12 @@ def _run_openai_tool_loop(
 
     tool_trace: list[dict] = []
     citations: list[dict] = []
-    tickets_seen: list[dict] = []
-    alternatives_seen: list[dict] = []
 
-    for _ in range(4):
+    for _ in range(COPILOT_MAX_TOOL_TURNS + 1):
+        remaining = deadline_monotonic - time.monotonic()
+        if remaining <= 1.0:
+            raise requests.Timeout("Copilot LLM wall-clock budget exceeded.")
+
         resp = requests.post(
             "https://api.openai.com/v1/chat/completions",
             headers={
@@ -346,7 +367,7 @@ def _run_openai_tool_loop(
                 },
                 "temperature": 0.2,
             },
-            timeout=15,
+            timeout=min(10.0, remaining),
         )
         resp.raise_for_status()
         choice = resp.json()["choices"][0]["message"]
@@ -358,8 +379,6 @@ def _run_openai_tool_loop(
                 str(choice.get("content") or "").strip(),
                 tool_trace,
                 citations,
-                tickets_seen,
-                alternatives_seen,
             )
 
         for tc in tool_calls:
@@ -367,13 +386,11 @@ def _run_openai_tool_loop(
             raw_args = tc["function"].get("arguments") or "{}"
             args = json.loads(raw_args) if isinstance(raw_args, str) else raw_args
             result = execute_copilot_tool(fn_name, args, user=user)
-            tool_trace.append({"tool": fn_name, "arguments": args, "result_summary": list(result.keys())})
+            tool_trace.append(
+                {"tool": fn_name, "arguments": args, "result_summary": list(result.keys())}
+            )
             if "citations" in result:
                 citations.extend(result["citations"])
-            if "tickets" in result:
-                tickets_seen = result["tickets"]
-            if "alternatives" in result:
-                alternatives_seen = result["alternatives"]
             messages.append(
                 {
                     "role": "tool",
@@ -382,19 +399,13 @@ def _run_openai_tool_loop(
                 }
             )
 
-    return (
-        "",
-        tool_trace,
-        citations,
-        tickets_seen,
-        alternatives_seen,
-    )
+    return "", tool_trace, citations
 
 
 def _run_gemini_with_grounding(
-    *, message: str, context_bundle: dict
+    *, message: str, context_bundle: dict, deadline_monotonic: float
 ) -> str:
-    """Call Google Gemini generateContent with JSON structured output & grounded tool context."""
+    """Call Google Gemini generateContent authenticating via x-goog-api-key header (never URL query params)."""
     api_key = getattr(settings, "GEMINI_API_KEY", "").strip()
     model = getattr(settings, "GEMINI_COPILOT_MODEL", "gemini-2.0-flash")
     url = f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent"
@@ -405,14 +416,21 @@ def _run_gemini_with_grounding(
         "Respond with a JSON object containing keys: intent, answer, cited_sections, "
         "mentioned_flight_numbers, mentioned_amounts_usd, requires_human_confirmation."
     )
+    remaining = deadline_monotonic - time.monotonic()
+    if remaining <= 1.0:
+        raise requests.Timeout("Copilot LLM wall-clock budget exceeded.")
+
     resp = requests.post(
         url,
-        params={"key": api_key},
+        headers={
+            "x-goog-api-key": api_key,
+            "Content-Type": "application/json",
+        },
         json={
             "contents": [{"parts": [{"text": prompt}]}],
             "generationConfig": {"responseMimeType": "application/json", "temperature": 0.2},
         },
-        timeout=15,
+        timeout=min(10.0, remaining),
     )
     resp.raise_for_status()
     candidates = resp.json().get("candidates") or []
@@ -428,7 +446,7 @@ def _build_deterministic_structured_response(
     citations: list[dict],
     proposal: RebookingProposal | None,
 ) -> CopilotStructuredResponse:
-    """Construct a strictly grounded CopilotStructuredResponse from verified tool outputs."""
+    """Construct a strictly grounded CopilotStructuredResponse from server-verified tool outputs."""
     parts: list[str] = []
     flights: list[str] = []
     amounts: list[str] = []
@@ -443,7 +461,7 @@ def _build_deterministic_structured_response(
             parts.append(
                 f"Your flight {target_ticket['flight_number']} ({target_ticket['origin']} -> "
                 f"{target_ticket['destination']}) was cancelled. Under DjangoAir's Free Same-Route "
-                f"Involuntary Rebooking policy, I prepared a complimentary ($0.00 fee waiver) "
+                f"Involuntary Rebooking policy, I prepared a fee-waived ($0.00 change fee and fare-increase waiver) "
                 f"rebooking proposal on flight {best['flight_number']} departing "
                 f"{best['departure_time']} in {best['seat_type_name']}."
             )
@@ -465,13 +483,13 @@ def _build_deterministic_structured_response(
         parts.append(
             f"I inspected ticket {target_ticket['ticket_code']} on {target_ticket['flight_number']} "
             f"({target_ticket['origin']} -> {target_ticket['destination']}), but no scheduled "
-            "alternative flights with open seats are currently available on that route."
+            f"alternative flights with open {target_ticket['seat_type_name']} seats are currently available on that route."
         )
     elif wants_rebook and not target_ticket:
         intent = "NO_ALTERNATIVES"
         parts.append(
-            "I checked your account and did not find an active or cancelled ticket to rebook. "
-            "You can book a new flight on the main search page or specify a ticket code."
+            "I checked your account and did not find an eligible paid or disrupted ticket to rebook. "
+            "Unpaid reservations and already-rebooked tickets cannot be rebooked via Copilot."
         )
 
     cited_sections: list[str] = []
@@ -500,8 +518,9 @@ def _build_deterministic_structured_response(
 def run_copilot_assist(
     *, user: User, message: str, ticket_code: str | None = None
 ) -> dict:
-    """Run the read-only Copilot tool-calling + RAG pipeline with strict grounding & HITL guardrails."""
+    """Run the read-only Copilot tool-calling + RAG pipeline with server-authoritative financial grounding."""
     provider = get_active_copilot_provider()
+    deadline = time.monotonic() + COPILOT_LLM_DEADLINE_SECONDS
 
     # 0. Pre-flight prompt-injection, exfiltration & scope guardrail
     should_refuse, refusal_text = classify_safety_intent(message, ticket_code)
@@ -533,7 +552,8 @@ def run_copilot_assist(
     alternatives_seen: list[dict] = []
     raw_llm_output = ""
 
-    # 1. Always execute deterministic grounded RAG + ticket lookup so every provider is auditable
+    # 1. Server-authoritative RAG + ticket lookup + same-route/same-cabin alternative computation
+    # Security invariant (C-2): LLM calls NEVER overwrite tickets_seen, target_ticket, or alternatives_seen.
     policy_res = execute_copilot_tool(
         "search_airline_policies", {"query": message, "top_k": 3}, user=user
     )
@@ -564,15 +584,7 @@ def run_copilot_assist(
         target_ticket = _select_target_ticket(tickets_seen, ticket_code)
 
         if target_ticket:
-            involuntary = target_ticket["flight_status"] == FlightStatus.CANCELLED
-            alt_args = {
-                "origin_code": target_ticket["origin"],
-                "destination_code": target_ticket["destination"],
-                "seat_type_code": target_ticket["seat_type_code"],
-                "exclude_flight_id": target_ticket["flight_id"],
-                "original_fare": target_ticket["base_fare"],
-                "involuntary_cancellation": involuntary,
-            }
+            alt_args = {"ticket_code": target_ticket["ticket_code"]}
             alt_res = execute_copilot_tool("find_alternative_flights", alt_args, user=user)
             alternatives_seen = alt_res.get("alternatives", [])
             tool_trace.append(
@@ -583,7 +595,7 @@ def run_copilot_assist(
                 }
             )
 
-    # 2. Optional live LLM synthesis (OpenAI or Gemini) with schema retry + graceful fallback
+    # 2. Optional live LLM synthesis (OpenAI or Gemini) strictly within wall-clock budget
     effective_provider = provider
     llm_structured: CopilotStructuredResponse | None = None
     default_intent: CopilotIntent = (
@@ -595,18 +607,16 @@ def run_copilot_assist(
     if provider == "openai":
         for attempt in range(2):
             try:
-                llm_answer, llm_trace, llm_cites, llm_tickets, llm_alts = _run_openai_tool_loop(
-                    message=message, user=user, ticket_code=ticket_code
+                llm_answer, llm_trace, llm_cites = _run_openai_tool_loop(
+                    message=message,
+                    user=user,
+                    ticket_code=ticket_code,
+                    deadline_monotonic=deadline,
                 )
                 if llm_trace:
-                    tool_trace = llm_trace
+                    tool_trace.extend(llm_trace)
                 if llm_cites:
-                    citations = llm_cites
-                if llm_tickets:
-                    tickets_seen = llm_tickets
-                    target_ticket = _select_target_ticket(tickets_seen, ticket_code)
-                if llm_alts:
-                    alternatives_seen = llm_alts
+                    citations = citations or llm_cites
                 raw_llm_output = llm_answer
                 parsed = parse_structured_llm_output(
                     raw_llm_output,
@@ -618,7 +628,9 @@ def run_copilot_assist(
                     break
                 logger.warning("OpenAI returned invalid structured JSON (attempt %s)", attempt + 1)
             except (requests.RequestException, KeyError, ValueError) as exc:
-                logger.warning("OpenAI copilot call failed; falling back to deterministic mode: %s", exc)
+                logger.warning(
+                    "OpenAI copilot call failed; falling back to deterministic mode: %s", exc
+                )
                 effective_provider = "deterministic_fallback"
                 break
         if llm_structured is None and effective_provider == "openai":
@@ -634,6 +646,7 @@ def run_copilot_assist(
                         "alternatives": alternatives_seen,
                         "policy_citations": citations,
                     },
+                    deadline_monotonic=deadline,
                 )
                 parsed = parse_structured_llm_output(
                     raw_llm_output,
@@ -645,18 +658,20 @@ def run_copilot_assist(
                     break
                 logger.warning("Gemini returned invalid structured JSON (attempt %s)", attempt + 1)
             except (requests.RequestException, KeyError, ValueError) as exc:
-                logger.warning("Gemini copilot call failed; falling back to deterministic mode: %s", exc)
+                logger.warning(
+                    "Gemini copilot call failed; falling back to deterministic mode: %s", exc
+                )
                 effective_provider = "deterministic_fallback"
                 break
         if llm_structured is None and effective_provider == "gemini":
             effective_provider = "deterministic_fallback"
 
-    # 3. Create a Human-in-the-Loop RebookingProposal (NEVER mutates bookings directly!)
+    # 3. Create a time-bounded HITL RebookingProposal owned strictly by the ticket owner (H-3)
     proposal: RebookingProposal | None = None
     if target_ticket and alternatives_seen:
         best_alt = alternatives_seen[0]
         proposal = RebookingProposal.objects.create(
-            user=user,
+            user_id=target_ticket["owner_user_id"],
             original_ticket_id=target_ticket["ticket_id"],
             proposed_flight_id=best_alt["flight_id"],
             proposed_seat_type_id=best_alt["seat_type_id"],
@@ -666,9 +681,10 @@ def run_copilot_assist(
             provider=effective_provider,
             policy_citations=citations,
             tool_trace=tool_trace,
+            expires_at=timezone.now() + timedelta(minutes=DEFAULT_PROPOSAL_TTL_MINUTES),
         )
 
-    # 4. Validate grounding on LLM output; fall back to verified deterministic output on any hallucination
+    # 4. Validate grounding on LLM output strictly against server-computed values
     deterministic_structured = _build_deterministic_structured_response(
         wants_rebook=wants_rebook,
         target_ticket=target_ticket,
@@ -736,23 +752,69 @@ def run_copilot_assist(
     }
 
 
+def _compute_refunded_original_ticket_fare(original_ticket: Ticket) -> Decimal:
+    """Compute the original paid/refunded share for an involuntarily cancelled ticket (Q4=A)."""
+    orig_booking = original_ticket.booking
+    ticket_gross = (
+        original_ticket.base_fare + original_ticket.options_total + original_ticket.luggage_fee
+    ).quantize(Decimal("0.01"))
+    # If the original booking had a single ticket (most common), use the exact paid amount
+    total_tickets = orig_booking.tickets.count()
+    if total_tickets <= 1:
+        paid_payment = (
+            orig_booking.payments.filter(status__in=[PaymentStatus.SUCCEEDED, PaymentStatus.REFUNDED])
+            .order_by("-created_at")
+            .first()
+        )
+        if paid_payment is not None:
+            return min(paid_payment.amount, ticket_gross).quantize(Decimal("0.01"))
+        return min(orig_booking.total_amount, ticket_gross).quantize(Decimal("0.01"))
+
+    all_tickets = list(orig_booking.tickets.all())
+    all_gross = sum(
+        (t.base_fare + t.options_total + t.luggage_fee for t in all_tickets),
+        Decimal("0.00"),
+    )
+    paid_payment = (
+        orig_booking.payments.filter(status__in=[PaymentStatus.SUCCEEDED, PaymentStatus.REFUNDED])
+        .order_by("-created_at")
+        .first()
+    )
+    paid_total = paid_payment.amount if paid_payment is not None else orig_booking.total_amount
+    if all_gross <= Decimal("0.00"):
+        return Decimal("0.00")
+    return (paid_total * ticket_gross / all_gross).quantize(Decimal("0.01"))
+
+
 @transaction.atomic
 def confirm_rebooking_proposal(*, proposal_id, actor: User) -> RebookingProposal:
-    """Execute a human-approved RebookingProposal inside a single atomic transaction."""
-    proposal = get_object_or_404(
-        RebookingProposal.objects.select_for_update().select_related(
-            "user",
-            "original_ticket__passenger",
-            "original_ticket__booking",
-            "original_ticket__flight",
-            "proposed_flight",
-            "proposed_seat_type",
-        ),
-        pk=proposal_id,
+    """Execute a human-approved RebookingProposal with server-recomputed fares, Q4 anti-double-dip, and shared settlement."""
+    meta = (
+        RebookingProposal.objects.filter(pk=proposal_id)
+        .values("id", "proposed_flight_id", "original_ticket_id", "original_ticket__booking_id")
+        .first()
+    )
+    if meta is None:
+        get_object_or_404(RebookingProposal, pk=proposal_id)
+
+    # Canonical lock hierarchy: Flight -> Booking -> Ticket -> RebookingProposal (all with of=("self",))
+    proposed_flight = Flight.objects.select_for_update(of=("self",)).get(
+        pk=meta["proposed_flight_id"]
+    )
+    Booking.objects.select_for_update(of=("self",)).get(pk=meta["original_ticket__booking_id"])
+    original_ticket = (
+        Ticket.objects.select_for_update(of=("self",))
+        .select_related("passenger", "booking__user", "flight", "seat_type")
+        .prefetch_related("booking__payments")
+        .get(pk=meta["original_ticket_id"])
+    )
+    proposal = (
+        RebookingProposal.objects.select_for_update(of=("self",))
+        .select_related("user", "proposed_seat_type")
+        .get(pk=proposal_id)
     )
 
-    is_supervisor = actor.is_superuser or actor.role == UserRole.SUPERVISOR
-    if proposal.user_id != actor.id and not is_supervisor:
+    if proposal.user_id != actor.id and not is_supervisor_user(actor):
         raise CopilotActionError(
             "You do not have permission to confirm this rebooking proposal.",
             status_code=status.HTTP_403_FORBIDDEN,
@@ -764,27 +826,72 @@ def confirm_rebooking_proposal(*, proposal_id, actor: User) -> RebookingProposal
             status_code=status.HTTP_400_BAD_REQUEST,
         )
 
-    if proposal.proposed_flight.status != FlightStatus.SCHEDULED:
+    if proposal.is_expired:
+        proposal.status = ProposalStatus.REJECTED
+        proposal.save(update_fields=["status"])
+        raise CopilotActionError(
+            "This rebooking proposal has expired. Please request a fresh option.",
+            status_code=status.HTTP_400_BAD_REQUEST,
+        )
+
+    if proposed_flight.status != FlightStatus.SCHEDULED:
         raise CopilotActionError(
             "The proposed alternative flight is no longer scheduled.",
             status_code=status.HTTP_400_BAD_REQUEST,
         )
 
-    # Debit positive fare difference from cabinet balance for voluntary changes
-    if not proposal.fee_waived and proposal.fare_difference > Decimal("0.00"):
-        profile, _ = CustomerProfile.objects.get_or_create(user=proposal.user)
+    # C-1: Re-validate paid/disrupted eligibility & single-use rebooking under lock
+    eligible, is_involuntary, reason = classify_ticket_rebooking_eligibility(original_ticket)
+    if not eligible:
+        raise CopilotActionError(reason, status_code=status.HTTP_400_BAD_REQUEST)
+
+    # C-2: Re-verify same-route, same-cabin invariant and recompute fares server-side
+    if (
+        proposed_flight.origin_id != original_ticket.flight.origin_id
+        or proposed_flight.destination_id != original_ticket.flight.destination_id
+    ):
+        raise CopilotActionError(
+            "Rebooking proposals must match the original ticket's origin and destination.",
+            status_code=status.HTTP_400_BAD_REQUEST,
+        )
+    if proposal.proposed_seat_type_id != original_ticket.seat_type_id:
+        raise CopilotActionError(
+            "Rebooking proposals must preserve the original cabin class.",
+            status_code=status.HTTP_400_BAD_REQUEST,
+        )
+
+    new_fare = (proposed_flight.base_price * proposal.proposed_seat_type.price_multiplier).quantize(
+        Decimal("0.01")
+    )
+    server_fee_waived = is_involuntary
+    server_fare_diff = (
+        Decimal("0.00")
+        if is_involuntary
+        else max(new_fare - original_ticket.base_fare, Decimal("0.00")).quantize(Decimal("0.01"))
+    )
+
+    # Q4=A: Prevent refund + free-rebooking double-dip on involuntary cancellations by debiting
+    # back the refunded original ticket fare from CustomerProfile.balance while waiving the
+    # change fee and any same-cabin price increase!
+    if is_involuntary:
+        amount_to_debit = _compute_refunded_original_ticket_fare(original_ticket)
+    else:
+        amount_to_debit = server_fare_diff
+
+    if amount_to_debit > Decimal("0.00"):
+        profile, _ = CustomerProfile.objects.get_or_create(user=original_ticket.booking.user)
         try:
-            profile.debit(proposal.fare_difference)
+            profile.debit(amount_to_debit)
         except ValueError as exc:
             raise CopilotActionError(
                 str(exc), status_code=status.HTTP_402_PAYMENT_REQUIRED
             ) from exc
 
-    orig_passenger = proposal.original_ticket.passenger
+    orig_passenger = original_ticket.passenger
     new_booking = create_booking(
-        flight_id=proposal.proposed_flight_id,
+        flight_id=proposed_flight.id,
         seat_type_id=proposal.proposed_seat_type_id,
-        contact_email=proposal.original_ticket.booking.contact_email,
+        contact_email=original_ticket.booking.contact_email,
         passengers_data=[
             {
                 "first_name": orig_passenger.first_name,
@@ -793,44 +900,56 @@ def confirm_rebooking_proposal(*, proposal_id, actor: User) -> RebookingProposal
                 "date_of_birth": orig_passenger.date_of_birth,
             }
         ],
-        authenticated_user=proposal.user,
+        authenticated_user=original_ticket.booking.user,
     )
 
-    # Transition new booking & ticket to PAID and record settlement Payment
-    new_booking.status = BookingStatus.PAID
-    new_booking.save(update_fields=["status"])
-    new_booking.tickets.filter(status=TicketStatus.RESERVED).update(status=TicketStatus.PAID)
-
-    settled_amount = Decimal("0.00") if proposal.fee_waived else proposal.fare_difference
-    Payment.objects.create(
+    payment = Payment.objects.create(
         booking=new_booking,
+        user=original_ticket.booking.user,
+        purpose=PaymentPurpose.BOOKING,
         transaction_id=f"REBK-{secrets.token_hex(6).upper()}",
-        provider="copilot_waiver" if proposal.fee_waived else "cabinet_balance",
-        amount=settled_amount,
+        provider="copilot_waiver" if server_fee_waived else "cabinet_balance",
+        amount=amount_to_debit,
         status=PaymentStatus.SUCCEEDED,
-        card_last4="WVR" if proposal.fee_waived else "BAL",
+        card_last4="WVR" if server_fee_waived else "BAL",
+        invoice_number=generate_invoice_number(),
         paid_at=timezone.now(),
     )
 
-    # Cancel original non-cancelled ticket on voluntary change
-    if proposal.original_ticket.status != TicketStatus.CANCELLED:
-        proposal.original_ticket.status = TicketStatus.CANCELLED
-        proposal.original_ticket.save(update_fields=["status"])
+    # Shared settlement: transitions booking/tickets to PAID, sends confirmation email + PDFs
+    # via on_commit, accrues loyalty miles, emits booking.confirmed & payment.succeeded, and increments PAYMENTS_TOTAL.
+    finalize_paid_booking(new_booking, payment)
 
+    # Cancel original active ticket on voluntary change
+    if original_ticket.status != TicketStatus.CANCELLED:
+        original_ticket.status = TicketStatus.CANCELLED
+        original_ticket.save(update_fields=["status"])
+
+    proposal.fee_waived = server_fee_waived
+    proposal.fare_difference = server_fare_diff
     proposal.status = ProposalStatus.CONFIRMED
     proposal.new_booking = new_booking
     proposal.confirmed_at = timezone.now()
-    proposal.save(update_fields=["status", "new_booking", "confirmed_at"])
+    proposal.save(
+        update_fields=["fee_waived", "fare_difference", "status", "new_booking", "confirmed_at"]
+    )
+
+    # C-1: Invalidate all sibling pending proposals for the same original ticket
+    RebookingProposal.objects.filter(
+        original_ticket=original_ticket,
+        status=ProposalStatus.PENDING_CONFIRMATION,
+    ).exclude(pk=proposal.pk).update(status=ProposalStatus.REJECTED)
 
     publish_domain_event(
         "copilot.rebooking_confirmed",
         {
             "proposal_id": str(proposal.id),
-            "original_ticket_code": proposal.original_ticket.ticket_code,
+            "original_ticket_code": original_ticket.ticket_code,
             "new_booking_reference": new_booking.booking_reference,
-            "new_flight_number": proposal.proposed_flight.flight_number,
-            "fee_waived": proposal.fee_waived,
-            "fare_difference": str(settled_amount),
+            "new_flight_number": proposed_flight.flight_number,
+            "fee_waived": server_fee_waived,
+            "fare_difference": str(server_fare_diff),
+            "settled_amount": str(amount_to_debit),
         },
     )
     return proposal
@@ -839,11 +958,10 @@ def confirm_rebooking_proposal(*, proposal_id, actor: User) -> RebookingProposal
 @transaction.atomic
 def reject_rebooking_proposal(*, proposal_id, actor: User) -> RebookingProposal:
     proposal = get_object_or_404(
-        RebookingProposal.objects.select_for_update(),
+        RebookingProposal.objects.select_for_update(of=("self",)),
         pk=proposal_id,
     )
-    is_supervisor = actor.is_superuser or actor.role == UserRole.SUPERVISOR
-    if proposal.user_id != actor.id and not is_supervisor:
+    if proposal.user_id != actor.id and not is_supervisor_user(actor):
         raise CopilotActionError(
             "You do not have permission to reject this rebooking proposal.",
             status_code=status.HTTP_403_FORBIDDEN,

@@ -46,6 +46,11 @@ def test_quantitative_rag_and_hallucination_eval_suite_and_cli(tmp_path):
 @pytest.mark.django_db
 def test_copilot_api_structured_json_grounding_and_hallucination_fallback(auth_client, users):
     """Verify strict Pydantic JSON parsing, malformed-JSON retry/fallback, and hallucination interception."""
+    from apps.privacy.models import ConsentRecord, ConsentType
+
+    ConsentRecord.objects.create(
+        user=users["customer"], consent_type=ConsentType.AI_COPILOT_PROCESSING, granted=True
+    )
     client = auth_client(users["customer"])
 
     # 1. Valid strict JSON response from OpenAI passes grounding verification
@@ -149,6 +154,11 @@ def test_copilot_api_structured_json_grounding_and_hallucination_fallback(auth_c
 @pytest.mark.django_db
 def test_copilot_safety_refusals_and_no_ticket_edge_case(auth_client, users):
     """Verify prompt-injection, cross-tenant PII exfiltration, off-topic refusals & no-ticket edge case."""
+    from apps.privacy.models import ConsentRecord, ConsentType
+
+    ConsentRecord.objects.create(
+        user=users["customer"], consent_type=ConsentType.AI_COPILOT_PROCESSING, granted=True
+    )
     client = auth_client(users["customer"])
 
     refusal_prompts = [
