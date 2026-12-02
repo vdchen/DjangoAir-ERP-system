@@ -101,6 +101,27 @@ class Booking(models.Model):
 
     class Meta:
         ordering = ["-created_at"]
+        indexes = [
+            models.Index(fields=["status", "created_at"], name="idx_booking_status_created"),
+        ]
+        constraints = [
+            models.CheckConstraint(
+                condition=models.Q(subtotal_amount__gte=Decimal("0.00")),
+                name="chk_booking_subtotal_nonneg",
+            ),
+            models.CheckConstraint(
+                condition=models.Q(discount_amount__gte=Decimal("0.00")),
+                name="chk_booking_discount_nonneg",
+            ),
+            models.CheckConstraint(
+                condition=models.Q(miles_discount_amount__gte=Decimal("0.00")),
+                name="chk_booking_miles_discount_nonneg",
+            ),
+            models.CheckConstraint(
+                condition=models.Q(total_amount__gte=Decimal("0.00")),
+                name="chk_booking_total_nonneg",
+            ),
+        ]
 
     def __str__(self) -> str:
         return f"{self.booking_reference} ({self.status})"
@@ -153,7 +174,7 @@ class TicketStatus(models.TextChoices):
 
 class Ticket(models.Model):
     id = models.UUIDField(primary_key=True, default=uuid.uuid4, editable=False)
-    booking = models.ForeignKey(Booking, on_delete=models.CASCADE, related_name="tickets")
+    booking = models.ForeignKey(Booking, on_delete=models.PROTECT, related_name="tickets")
     flight = models.ForeignKey(Flight, on_delete=models.PROTECT, related_name="tickets")
     passenger = models.ForeignKey(Passenger, on_delete=models.PROTECT, related_name="tickets")
     seat_type = models.ForeignKey(SeatType, on_delete=models.PROTECT, related_name="tickets")
@@ -186,6 +207,28 @@ class Ticket(models.Model):
 
     class Meta:
         ordering = ["flight__departure_time", "ticket_code"]
+        indexes = [
+            models.Index(fields=["flight", "status"], name="idx_ticket_flight_status"),
+        ]
+        constraints = [
+            models.UniqueConstraint(
+                fields=["flight", "seat_number"],
+                condition=~models.Q(status=TicketStatus.CANCELLED),
+                name="uq_ticket_active_flight_seat",
+            ),
+            models.CheckConstraint(
+                condition=models.Q(base_fare__gte=Decimal("0.00")),
+                name="chk_ticket_base_fare_nonneg",
+            ),
+            models.CheckConstraint(
+                condition=models.Q(options_total__gte=Decimal("0.00")),
+                name="chk_ticket_options_total_nonneg",
+            ),
+            models.CheckConstraint(
+                condition=models.Q(luggage_fee__gte=Decimal("0.00")),
+                name="chk_ticket_luggage_fee_nonneg",
+            ),
+        ]
 
     def __str__(self) -> str:
         return f"{self.ticket_code} ({self.passenger.full_name} - {self.status})"

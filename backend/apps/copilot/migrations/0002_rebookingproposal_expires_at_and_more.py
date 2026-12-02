@@ -24,6 +24,7 @@ class Migration(migrations.Migration):
                 null=True,
             ),
         ),
+        # safe-migration: ORM-only on_delete=PROTECT change (no DB DDL)
         migrations.AlterField(
             model_name="rebookingproposal",
             name="original_ticket",
@@ -33,6 +34,7 @@ class Migration(migrations.Migration):
                 to="bookings.ticket",
             ),
         ),
+        # safe-migration: ORM-only on_delete=PROTECT change (no DB DDL)
         migrations.AlterField(
             model_name="rebookingproposal",
             name="user",

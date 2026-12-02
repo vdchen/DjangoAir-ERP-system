@@ -2,9 +2,9 @@ from django.contrib.auth import authenticate
 from django.contrib.auth.password_validation import validate_password
 from django.core.exceptions import ValidationError as DjangoValidationError
 from rest_framework import serializers
-from rest_framework_simplejwt.tokens import RefreshToken
 
 from .models import CustomerProfile, User, UserRole
+from .tokens import issue_tokens_for_user
 
 
 def _validate_strong_password(value: str, *, user: User | None = None) -> str:
@@ -66,7 +66,7 @@ class LoginSerializer(serializers.Serializer):
             raise serializers.ValidationError("Invalid email or password.")
         if not user.is_active:
             raise serializers.ValidationError("Account is disabled.")
-        refresh = RefreshToken.for_user(user)
+        refresh = issue_tokens_for_user(user)
         return {
             "access": str(refresh.access_token),
             "refresh": str(refresh),

@@ -20,6 +20,12 @@ class EmailLog(models.Model):
 
     class Meta:
         ordering = ["-sent_at"]
+        indexes = [
+            models.Index(
+                fields=["recipient", "template_type", "sent_at"],
+                name="idx_emaillog_recip_tpl_sent",
+            ),
+        ]
 
     def __str__(self) -> str:
         return f"{self.template_type} -> {self.recipient} ({self.status})"

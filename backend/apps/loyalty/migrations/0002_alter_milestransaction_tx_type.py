@@ -10,6 +10,7 @@ class Migration(migrations.Migration):
     ]
 
     operations = [
+        # safe-migration: ORM-only TextChoices expansion (no DB DDL)
         migrations.AlterField(
             model_name="milestransaction",
             name="tx_type",

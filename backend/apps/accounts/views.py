@@ -33,6 +33,7 @@ from .serializers import (
 from .tokens import (
     blacklist_all_user_tokens,
     build_password_setup_token,
+    issue_tokens_for_user,
     verify_password_setup_token,
 )
 
@@ -154,7 +155,7 @@ class RegisterView(APIView):
         serializer = CustomerRegisterSerializer(data=request.data)
         serializer.is_valid(raise_exception=True)
         user = serializer.save()
-        refresh = RefreshToken.for_user(user)
+        refresh = issue_tokens_for_user(user)
         return Response(
             {
                 "access": str(refresh.access_token),
@@ -211,7 +212,7 @@ class GoogleOAuthLoginView(APIView):
             )
 
         user, created = authenticate_or_link_google_user(identity)
-        refresh = RefreshToken.for_user(user)
+        refresh = issue_tokens_for_user(user)
         return Response(
             {
                 "access": str(refresh.access_token),

@@ -5,7 +5,11 @@ Checks all apps/*/migrations/*.py files (skipping initial 0001_initial.py migrat
 for backward-incompatible or table-locking schema operations:
   - DeleteModel / RemoveField / RenameModel / RenameField (breaks rolling pods on N-1 code)
   - AddField with null=False (or omitted null) and no default= (table rewrite / NOT NULL error)
-  - AlterField setting null=False on an existing column (full-table lock / existing NULLs fail)
+  - AddField creating a blocking index (db_index=True, unique=True, or FK/O2O without db_index=False)
+  - AlterField with explicit or implicit null=False (can acquire ACCESS EXCLUSIVE table scan/rewrite)
+  - Standalone AddIndex (use AddIndexConcurrently or SeparateDatabaseAndState with CONCURRENTLY)
+  - Standalone AddConstraint (use SeparateDatabaseAndState with NOT VALID/VALIDATE or CONCURRENTLY)
+  - Raw RunSQL without explicit review marker
 
 Explicitly reviewed safe migrations can opt in per operation line with:
     # safe-migration: <reason>
@@ -19,6 +23,7 @@ from dataclasses import dataclass
 from pathlib import Path
 
 DESTRUCTIVE_OPS = frozenset({"DeleteModel", "RemoveField", "RenameModel", "RenameField"})
+FK_FIELD_TYPES = frozenset({"ForeignKey", "OneToOneField"})
 OPT_IN_MARKER = "safe-migration:"
 
 
@@ -52,6 +57,19 @@ def _line_has_opt_in(source_lines: list[str], start_line: int, end_line: int) ->
     return any(OPT_IN_MARKER in source_lines[idx - 1] for idx in range(lo, hi + 1))
 
 
+def _collect_state_only_nodes(tree: ast.AST) -> set[int]:
+    """Collect AST node IDs inside SeparateDatabaseAndState(..., state_operations=[...])."""
+    state_only_ids: set[int] = set()
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Call) and _call_name(node) == "SeparateDatabaseAndState":
+            kws = _keyword_map(node)
+            state_ops = kws.get("state_operations")
+            if state_ops is not None:
+                for child in ast.walk(state_ops):
+                    state_only_ids.add(id(child))
+    return state_only_ids
+
+
 def inspect_migration_source(source: str, file_label: str) -> list[MigrationHazard]:
     """Analyze a single Django migration file source string and return detected hazards."""
     tree = ast.parse(source, filename=file_label)
@@ -69,11 +87,22 @@ def inspect_migration_source(source: str, file_label: str) -> list[MigrationHaza
                 ):
                     return []
 
+    state_only_ids = _collect_state_only_nodes(tree)
+
     for node in ast.walk(tree):
         if not isinstance(node, ast.Call):
             continue
+        if id(node) in state_only_ids:
+            continue
+
         op_name = _call_name(node)
-        if op_name not in DESTRUCTIVE_OPS and op_name not in {"AddField", "AlterField"}:
+        if op_name not in DESTRUCTIVE_OPS and op_name not in {
+            "AddField",
+            "AlterField",
+            "AddIndex",
+            "AddConstraint",
+            "RunSQL",
+        }:
             continue
 
         start_line = getattr(node, "lineno", 1)
@@ -104,7 +133,9 @@ def inspect_migration_source(source: str, file_label: str) -> list[MigrationHaza
                     f_kws.get("auto_now_add"), True
                 )
                 field_type = _call_name(field_call)
-                if field_type != "ManyToManyField" and not (is_nullable or has_default or is_auto_now):
+                if field_type != "ManyToManyField" and not (
+                    is_nullable or has_default or is_auto_now
+                ):
                     hazards.append(
                         MigrationHazard(
                             file_path=file_label,
@@ -116,23 +147,86 @@ def inspect_migration_source(source: str, file_label: str) -> list[MigrationHaza
                             ),
                         )
                     )
+                creates_blocking_index = (
+                    _is_const_bool(f_kws.get("db_index"), True)
+                    or _is_const_bool(f_kws.get("unique"), True)
+                    or (
+                        field_type in FK_FIELD_TYPES
+                        and not _is_const_bool(f_kws.get("db_index"), False)
+                    )
+                )
+                if creates_blocking_index:
+                    hazards.append(
+                        MigrationHazard(
+                            file_path=file_label,
+                            line=start_line,
+                            operation="AddField",
+                            reason=(
+                                "AddField with db_index=True, unique=True, or ForeignKey without "
+                                "db_index=False creates a blocking index on PostgreSQL. Set "
+                                "db_index=False and create the index CONCURRENTLY in a separate "
+                                "atomic=False migration, or annotate with '# safe-migration: <reason>'."
+                            ),
+                        )
+                    )
         elif op_name == "AlterField":
             kws = _keyword_map(node)
             field_call = kws.get("field")
             if isinstance(field_call, ast.Call):
                 f_kws = _keyword_map(field_call)
-                if _is_const_bool(f_kws.get("null"), False):
+                if not _is_const_bool(f_kws.get("null"), True):
                     hazards.append(
                         MigrationHazard(
                             file_path=file_label,
                             line=start_line,
                             operation="AlterField",
                             reason=(
-                                "AlterField with explicit null=False can acquire an ACCESS EXCLUSIVE "
-                                "lock on populated tables. Verify backfill and annotate with '# safe-migration: <reason>'."
+                                "AlterField with explicit or implicit null=False can acquire an "
+                                "ACCESS EXCLUSIVE lock or rewrite populated tables. Verify safety "
+                                "(e.g. ORM-only choices/on_delete) and annotate with "
+                                "'# safe-migration: <reason>'."
                             ),
                         )
                     )
+        elif op_name == "AddIndex":
+            hazards.append(
+                MigrationHazard(
+                    file_path=file_label,
+                    line=start_line,
+                    operation="AddIndex",
+                    reason=(
+                        "Blocking AddIndex locks writes on PostgreSQL. Use "
+                        "SeparateDatabaseAndState with CREATE INDEX CONCURRENTLY (atomic = False) "
+                        "or annotate with '# safe-migration: <reason>'."
+                    ),
+                )
+            )
+        elif op_name == "AddConstraint":
+            hazards.append(
+                MigrationHazard(
+                    file_path=file_label,
+                    line=start_line,
+                    operation="AddConstraint",
+                    reason=(
+                        "Blocking AddConstraint acquires ACCESS EXCLUSIVE lock on PostgreSQL. "
+                        "Use SeparateDatabaseAndState with NOT VALID + VALIDATE CONSTRAINT or "
+                        "CREATE UNIQUE INDEX CONCURRENTLY (atomic = False), or annotate with "
+                        "'# safe-migration: <reason>'."
+                    ),
+                )
+            )
+        elif op_name == "RunSQL":
+            hazards.append(
+                MigrationHazard(
+                    file_path=file_label,
+                    line=start_line,
+                    operation="RunSQL",
+                    reason=(
+                        "Raw RunSQL migration requires explicit lock-safety review. "
+                        "Annotate with '# safe-migration: <reason>'."
+                    ),
+                )
+            )
 
     return hazards
 

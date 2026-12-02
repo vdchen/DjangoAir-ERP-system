@@ -2,8 +2,17 @@ from django.contrib.auth.tokens import default_token_generator
 from django.utils.encoding import force_bytes, force_str
 from django.utils.http import urlsafe_base64_decode, urlsafe_base64_encode
 from rest_framework_simplejwt.token_blacklist.models import BlacklistedToken, OutstandingToken
+from rest_framework_simplejwt.tokens import RefreshToken
 
 from .models import User
+
+
+def issue_tokens_for_user(user: User) -> RefreshToken:
+    """Issue a SimpleJWT RefreshToken carrying role/is_superuser claims for API & WS services."""
+    refresh = RefreshToken.for_user(user)
+    refresh["role"] = str(user.role)
+    refresh["is_superuser"] = bool(user.is_superuser)
+    return refresh
 
 
 def build_password_setup_token(user: User) -> tuple[str, str]:

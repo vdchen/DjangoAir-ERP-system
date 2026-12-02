@@ -25,6 +25,12 @@ class Option(models.Model):
 
     class Meta:
         ordering = ["category", "name"]
+        constraints = [
+            models.CheckConstraint(
+                condition=models.Q(price__gte=Decimal("0.00")),
+                name="chk_option_price_nonneg",
+            ),
+        ]
 
     def __str__(self) -> str:
         return f"{self.name} (${self.price})"
@@ -58,6 +64,16 @@ class Flight(models.Model):
 
     class Meta:
         ordering = ["departure_time"]
+        constraints = [
+            models.CheckConstraint(
+                condition=models.Q(arrival_time__gt=models.F("departure_time")),
+                name="chk_flight_arrival_after_departure",
+            ),
+            models.CheckConstraint(
+                condition=models.Q(base_price__gte=Decimal("0.00")),
+                name="chk_flight_base_price_nonneg",
+            ),
+        ]
 
     def __str__(self) -> str:
         return f"{self.flight_number} ({self.origin.code} -> {self.destination.code})"

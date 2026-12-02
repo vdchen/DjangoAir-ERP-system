@@ -66,6 +66,17 @@ class RebookingProposal(models.Model):
 
     class Meta:
         ordering = ["-created_at"]
+        constraints = [
+            models.UniqueConstraint(
+                fields=["original_ticket"],
+                condition=models.Q(status=ProposalStatus.CONFIRMED),
+                name="uq_rebooking_confirmed_ticket",
+            ),
+            models.CheckConstraint(
+                condition=models.Q(fare_difference__gte=Decimal("0.00")),
+                name="chk_rebooking_fare_diff_nonneg",
+            ),
+        ]
 
     @property
     def is_expired(self) -> bool:

@@ -254,6 +254,13 @@ WEBHOOK_MOCK_URL = os.environ.get(
 )
 WEBHOOK_TIMEOUT_SECONDS = int(os.environ.get("WEBHOOK_TIMEOUT_SECONDS", "5"))
 WEBHOOK_ALLOW_PRIVATE_URLS = os.environ.get("WEBHOOK_ALLOW_PRIVATE_URLS", "1") == "1"
+WEBHOOK_ALLOWED_INTERNAL_URLS = [
+    u.strip()
+    for u in os.environ.get("WEBHOOK_ALLOWED_INTERNAL_URLS", "").split(",")
+    if u.strip()
+]
+OUTBOX_REQUIRE_REDIS_PUBSUB = os.environ.get("OUTBOX_REQUIRE_REDIS_PUBSUB", "0") == "1"
+OUTBOX_ORPHAN_AGE_SECONDS = int(os.environ.get("OUTBOX_ORPHAN_AGE_SECONDS", "30"))
 
 # Google OAuth2 Social Login (ID token verification only requires client ID audience)
 GOOGLE_OAUTH_CLIENT_ID = os.environ.get("GOOGLE_OAUTH_CLIENT_ID", "")

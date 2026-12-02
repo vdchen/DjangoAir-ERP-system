@@ -64,6 +64,16 @@ class Payment(models.Model):
 
     class Meta:
         ordering = ["-created_at"]
+        indexes = [
+            models.Index(fields=["created_at"], name="idx_payment_created_at"),
+            models.Index(fields=["user"], name="idx_payment_user"),
+        ]
+        constraints = [
+            models.CheckConstraint(
+                condition=models.Q(amount__gte=0),
+                name="chk_payment_amount_nonneg",
+            ),
+        ]
 
     def __str__(self) -> str:
         return f"{self.invoice_number} ({self.status}) ${self.amount}"
