@@ -26,12 +26,21 @@ def test_payment_provider_factory_and_stripe_gateway_outcomes():
     with override_settings(PAYMENT_PROVIDER="stripe", STRIPE_SECRET_KEY=""):
         provider = get_payment_provider()
         assert isinstance(provider, StripeGatewayProvider)
-        missing_key_res = provider.charge(
+        # Raw card number rejected (PCI-DSS C-5)
+        raw_card_res = provider.charge(
             amount=Decimal("120.00"),
             card_number="4242424242424242",
             exp_month=12,
             exp_year=2030,
             cvv="424",
+        )
+        assert raw_card_res.success is False
+        assert "Raw card numbers" in raw_card_res.failure_reason
+
+        # Missing STRIPE_SECRET_KEY reported when valid pm_ token is passed
+        missing_key_res = provider.charge(
+            amount=Decimal("120.00"),
+            payment_method_id="pm_card_visa",
         )
         assert missing_key_res.success is False
         assert missing_key_res.provider == "stripe"
@@ -39,19 +48,24 @@ def test_payment_provider_factory_and_stripe_gateway_outcomes():
 
     stripe_provider = StripeGatewayProvider(api_key="sk_test_fake_key_12345")
 
-    # 1. Successful PaymentIntent with pm_ token
-    with patch("stripe.PaymentIntent.create", return_value={"id": "pi_test_ok", "status": "succeeded"}) as mock_pi:
+    # 1. Successful PaymentIntent with pm_ token and real last4 from expanded latest_charge
+    with patch(
+        "stripe.PaymentIntent.create",
+        return_value={
+            "id": "pi_test_ok",
+            "status": "succeeded",
+            "latest_charge": {"payment_method_details": {"card": {"last4": "4242"}}},
+        },
+    ) as mock_pi:
         ok = stripe_provider.charge(
             amount=Decimal("250.50"),
-            card_number="pm_card_visa",
-            exp_month=12,
-            exp_year=2030,
-            cvv="424",
+            payment_method_id="pm_card_visa",
             cardholder_name="Alice",
             idempotency_key="idem-stripe-1",
         )
     assert ok.success is True
     assert ok.transaction_id == "pi_test_ok"
+    assert ok.card_last4 == "4242"
     assert ok.provider == "stripe"
     assert mock_pi.call_args.kwargs["amount"] == 25050
     assert mock_pi.call_args.kwargs["idempotency_key"] == "idem-stripe-1"
@@ -61,37 +75,36 @@ def test_payment_provider_factory_and_stripe_gateway_outcomes():
     with patch("stripe.PaymentIntent.create", side_effect=card_err):
         declined = stripe_provider.charge(
             amount=Decimal("99.00"),
-            card_number="4000000000000002",
-            exp_month=12,
-            exp_year=2030,
-            cvv="424",
+            payment_method_id="pm_card_chargeDeclined",
         )
     assert declined.success is False
-    assert declined.card_last4 == "0002"
     assert "declined" in declined.failure_reason.lower()
 
     # 3. Generic StripeError
     with patch("stripe.PaymentIntent.create", side_effect=stripe.APIConnectionError("network timeout")):
         api_err = stripe_provider.charge(
             amount=Decimal("99.00"),
-            card_number="4242424242424242",
-            exp_month=12,
-            exp_year=2030,
-            cvv="424",
+            payment_method_id="pm_card_visa",
         )
     assert api_err.success is False
     assert "Stripe gateway error" in api_err.failure_reason
 
     # 4. Non-succeeded PaymentIntent status (e.g. requires_action)
-    with patch("stripe.PaymentIntent.create", return_value={"id": "pi_test_pending", "status": "requires_action"}):
+    with patch(
+        "stripe.PaymentIntent.create",
+        return_value={
+            "id": "pi_test_pending",
+            "status": "requires_action",
+            "client_secret": "pi_test_pending_secret_abc",
+        },
+    ):
         pending = stripe_provider.charge(
             amount=Decimal("99.00"),
-            card_number="4242424242424242",
-            exp_month=12,
-            exp_year=2030,
-            cvv="424",
+            payment_method_id="pm_card_visa",
         )
     assert pending.success is False
+    assert pending.requires_action is True
+    assert pending.client_secret == "pi_test_pending_secret_abc"
     assert "requires_action" in pending.failure_reason
 
 

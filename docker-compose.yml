@@ -36,6 +36,10 @@ services:
       REDIS_URL: ${REDIS_URL:-redis://redis:6379/0}
       CELERY_BROKER_URL: ${CELERY_BROKER_URL:-redis://redis:6379/0}
       CELERY_RESULT_BACKEND: ${CELERY_RESULT_BACKEND:-redis://redis:6379/1}
+    command: >
+      sh -c "python manage.py migrate --noinput &&
+      python manage.py seed_demo_data &&
+      exec gunicorn config.wsgi:application --config config/gunicorn_conf.py --bind 0.0.0.0:8000 --worker-class gthread --workers $${GUNICORN_WORKERS:-2} --threads $${GUNICORN_THREADS:-4} --timeout 60"
     depends_on:
       postgres:
         condition: service_healthy
@@ -50,7 +54,7 @@ services:
   celery_worker:
     build:
       context: ./backend
-    command: celery -A config worker --loglevel=info
+    command: celery -A config worker --loglevel=info --concurrency=2 --prefetch-multiplier=1
     env_file:
       - ${ENV_FILE:-.env.example}
     environment:
@@ -121,6 +125,7 @@ services:
     profiles: ["observability"]
     volumes:
       - ./observability/prometheus.yml:/etc/prometheus/prometheus.yml:ro
+      - ./observability/alerts.yml:/etc/prometheus/alerts.yml:ro
     ports:
       - "${PROMETHEUS_PORT:-9090}:9090"
     depends_on:

@@ -1,7 +1,19 @@
 const { test, expect } = require("@playwright/test");
 
+async function loginCabinet(page, email, password) {
+  await page.fill("#cabinet-email", email);
+  await page.fill("#cabinet-password", password);
+  await page.click("#cabinet-login-btn");
+}
+
+async function loginStaff(page, email, password) {
+  await page.fill("#staff-email", email);
+  await page.fill("#staff-password", password);
+  await page.click("#staff-login-btn");
+}
+
 test.describe("DjangoAir ERP End-to-End Browser Flows", () => {
-  test("Customer 4-step booking, emulated payment decline/approve, and PDF invoice", async ({
+  test("Customer 4-step booking, emulated payment decline/approve, and signed PDF invoice", async ({
     page,
     request,
   }) => {
@@ -36,14 +48,20 @@ test.describe("DjangoAir ERP End-to-End Browser Flows", () => {
     await page.getByRole("button", { name: /Approved \(4242\)/ }).click();
     await page.click("#pay-and-book-btn");
 
-    // Step 4: Confirmation screen + PDF invoice check
+    // Step 4: Confirmation screen + signed PDF invoice check (C-3)
     await expect(page.getByText("Booking Confirmed & Paid")).toBeVisible();
     const ticketCode = (await page.locator(".da-ticket-code").first().textContent()).trim();
     expect(ticketCode).toMatch(/^DA-/);
 
     const invoiceHref = await page.locator("#download-invoice-pdf-btn").getAttribute("href");
-    expect(invoiceHref).toMatch(/\/api\/v1\/payments\/.+\/invoice\.pdf$/);
+    expect(invoiceHref).toMatch(/\/api\/v1\/payments\/.+\/invoice\.pdf\?access_token=.+$/);
 
+    // Verify unsigned invoice URL is rejected (C-3)
+    const unsignedHref = invoiceHref.split("?")[0];
+    const unauthResp = await request.get(unsignedHref);
+    expect([401, 403]).toContain(unauthResp.status());
+
+    // Signed invoice PDF succeeds
     const pdfResp = await request.get(invoiceHref);
     expect(pdfResp.status()).toBe(200);
     expect(pdfResp.headers()["content-type"]).toContain("application/pdf");
@@ -63,21 +81,19 @@ test.describe("DjangoAir ERP End-to-End Browser Flows", () => {
     await page.click("#google-mock-submit-btn");
     await expect(page.getByText("Google Connected")).toBeVisible();
 
-    // Sign out and sign in as seeded demo customer Alice
+    // Sign out and sign in as seeded demo customer Alice using explicit credentials
     await page.click("#cabinet-signout-btn");
-    await page.click("#fill-demo-customer-btn");
-    await page.click("#cabinet-login-btn");
+    await loginCabinet(page, "alice@example.com", "Customer123!");
 
     await expect(page.getByText("alice@example.com")).toBeVisible();
     await expect(page.getByText("Upcoming Flights")).toBeVisible();
     await expect(page.getByText("Previous Flights")).toBeVisible();
 
-    // Perform online check-in if PAID
+    // Non-conditional assertion: seeded Alice MUST have a check-in eligible PAID ticket
     const checkInBtn = page.getByRole("button", { name: "Online Check-In" }).first();
-    if (await checkInBtn.isVisible()) {
-      await checkInBtn.click();
-      await expect(page.locator(".alert-success")).toContainText("Online check-in completed");
-    }
+    await expect(checkInBtn).toBeVisible();
+    await checkInBtn.click();
+    await expect(page.locator(".alert-success")).toContainText("Online check-in completed");
 
     // Verify PDF Boarding Pass (QR) download triggers cleanly
     const downloadPromise = page.waitForEvent("download");
@@ -92,24 +108,21 @@ test.describe("DjangoAir ERP End-to-End Browser Flows", () => {
     await page.goto("/staff/");
 
     // Level 1: Gate Manager sees ONLY Gate Boarding tab
-    await page.getByRole("button", { name: /Level 1 — Gate Manager/ }).click();
-    await page.click("#staff-login-btn");
+    await loginStaff(page, "gate@djangoair.local", "Gate123!");
     await expect(page.getByRole("button", { name: /Gate Boarding \(L1\+\)/ })).toBeVisible();
     await expect(page.getByRole("button", { name: /Check-in & Luggage/ })).toHaveCount(0);
     await expect(page.getByRole("button", { name: /Supervisor Control/ })).toHaveCount(0);
 
     // Sign out -> Level 2: Check-in Manager sees Gate + Check-in, NOT Supervisor
     await page.getByRole("button", { name: "Sign Out" }).click();
-    await page.getByRole("button", { name: /Level 2 — Check-in Manager/ }).click();
-    await page.click("#staff-login-btn");
+    await loginStaff(page, "checkin@djangoair.local", "Checkin123!");
     await expect(page.getByRole("button", { name: /Gate Boarding \(L1\+\)/ })).toBeVisible();
     await expect(page.getByRole("button", { name: /Check-in & Luggage/ })).toBeVisible();
     await expect(page.getByRole("button", { name: /Supervisor Control/ })).toHaveCount(0);
 
     // Sign out -> Level 3: Supervisor sees all 3 tabs and can add an option
     await page.getByRole("button", { name: "Sign Out" }).click();
-    await page.getByRole("button", { name: /Level 3 — Supervisor/ }).click();
-    await page.click("#staff-login-btn");
+    await loginStaff(page, "supervisor@djangoair.local", "Supervisor123!");
     await expect(page.getByRole("button", { name: /Supervisor Control \(L3\)/ })).toBeVisible();
 
     await expect(page.getByText("Revenue, Load Factor & Operations Dashboard")).toBeVisible();
@@ -157,15 +170,21 @@ test.describe("DjangoAir ERP End-to-End Browser Flows", () => {
     await expect(page.getByText(`Seat ${chosenOutSeat}`)).toBeVisible();
   });
 
-  test("AI Disruption & Rebooking Copilot retrieves policy citations and executes HITL rebooking", async ({
+  test("AI Disruption & Rebooking Copilot requires GDPR consent, retrieves citations, and executes HITL rebooking", async ({
     page,
   }) => {
     await page.goto("/");
     await page.click("#nav-personal-cabinet");
-    await page.click("#fill-demo-customer-btn");
-    await page.click("#cabinet-login-btn");
+    await loginCabinet(page, "alice@example.com", "Customer123!");
 
     await expect(page.getByText("Disruption & Rebooking Assistant")).toBeVisible();
+
+    // Grant explicit AI_COPILOT_PROCESSING consent (M-4) if banner is shown
+    const consentBtn = page.locator("#copilot-grant-consent-btn");
+    if (await consentBtn.isVisible()) {
+      await consentBtn.click();
+      await expect(page.locator("#copilot-consent-banner")).toHaveCount(0);
+    }
 
     // Ask Copilot for rebooking options on Alice's upcoming flight
     await page.click("#copilot-chip-rebook");
@@ -183,8 +202,7 @@ test.describe("DjangoAir ERP End-to-End Browser Flows", () => {
   }) => {
     await page.goto("/");
     await page.click("#nav-personal-cabinet");
-    await page.click("#fill-demo-customer-btn");
-    await page.click("#cabinet-login-btn");
+    await loginCabinet(page, "alice@example.com", "Customer123!");
 
     await expect(page.getByText("DjangoAir SkyMiles Frequent Flyer")).toBeVisible();
     await expect(page.getByText("SILVER TIER", { exact: true })).toBeVisible();
@@ -203,5 +221,26 @@ test.describe("DjangoAir ERP End-to-End Browser Flows", () => {
     ]);
     expect(download.suggestedFilename()).toBe("djangoair-dsar-export.json");
     await expect(page.getByText(/Personal data export generated/i)).toBeVisible();
+  });
+
+  test("Self-hosted Swagger UI (/api/v1/docs/) and hardened mock monitors load cleanly with zero CSP errors", async ({
+    page,
+  }) => {
+    const consoleErrors = [];
+    page.on("pageerror", (err) => consoleErrors.push(err.message));
+
+    await page.goto("/api/v1/docs/");
+    await expect(page.locator("#swagger-ui")).toBeVisible();
+    await expect(page.locator(".swagger-ui .topbar, .swagger-ui .info")).toBeVisible({
+      timeout: 10000,
+    });
+
+    await page.goto("/mobile-mock/");
+    await expect(page.getByText("DjangoAir Mobile WebSocket API (Flask Mock)")).toBeVisible();
+
+    await page.goto("/mock-webhook/");
+    await expect(page.getByText("Third-Party Webhook Receiver (Flask Mock)")).toBeVisible();
+
+    expect(consoleErrors).toEqual([]);
   });
 });

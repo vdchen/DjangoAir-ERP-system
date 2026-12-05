@@ -4,6 +4,7 @@ from .views import (
     BookingCreateView,
     BookingDetailView,
     CabinetBoardingPassPdfView,
+    CabinetClaimDisruptionRefundView,
     CabinetOnlineCheckInView,
     CabinetOverviewView,
     StaffCheckInView,
@@ -22,6 +23,11 @@ urlpatterns = [
         "cabinet/tickets/<str:ticket_code>/check-in/",
         CabinetOnlineCheckInView.as_view(),
         name="cabinet-online-checkin",
+    ),
+    path(
+        "cabinet/tickets/<str:ticket_code>/claim-refund/",
+        CabinetClaimDisruptionRefundView.as_view(),
+        name="cabinet-claim-disruption-refund",
     ),
     path(
         "cabinet/tickets/<str:ticket_code>/boarding-pass.pdf",

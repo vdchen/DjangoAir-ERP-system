@@ -1,5 +1,14 @@
+import os
+
 from django.http import HttpResponse
-from prometheus_client import CONTENT_TYPE_LATEST, Counter, Histogram, generate_latest
+from prometheus_client import (
+    CONTENT_TYPE_LATEST,
+    CollectorRegistry,
+    Counter,
+    Histogram,
+    generate_latest,
+    multiprocess,
+)
 
 HTTP_REQUESTS_TOTAL = Counter(
     "djangoair_http_requests_total",
@@ -56,5 +65,11 @@ GDPR_REQUESTS_TOTAL = Counter(
 
 
 def metrics_view(_request):
-    """Expose Prometheus metrics in standard text exposition format."""
-    return HttpResponse(generate_latest(), content_type=CONTENT_TYPE_LATEST)
+    """Expose Prometheus metrics across Gunicorn/Celery workers in exposition format."""
+    if os.environ.get("PROMETHEUS_MULTIPROC_DIR"):
+        registry = CollectorRegistry()
+        multiprocess.MultiProcessCollector(registry)
+        payload = generate_latest(registry)
+    else:
+        payload = generate_latest()
+    return HttpResponse(payload, content_type=CONTENT_TYPE_LATEST)

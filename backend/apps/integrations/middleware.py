@@ -15,13 +15,25 @@ def _normalize_endpoint(path: str) -> str:
     parts = [p for p in path.split("/") if p]
     normalized = []
     for part in parts:
+        upper = part.upper()
         if len(part) == 36 and part.count("-") == 4:
             normalized.append(":id")
-        elif part.startswith(("BK-", "DA-", "INV-")):
+        elif upper.startswith(("BK-", "DA-", "INV-")):
             normalized.append(":code")
         else:
             normalized.append(part)
     return "/" + "/".join(normalized)
+
+
+def _resolve_endpoint_label(request) -> str:
+    """Use Django's resolved URL pattern template so scanner 404s cannot explode label cardinality."""
+    match = getattr(request, "resolver_match", None)
+    if match is None:
+        return "/<unmatched>"
+    route = getattr(match, "route", None)
+    if route:
+        return "/" + route.lstrip("/").rstrip("/")
+    return _normalize_endpoint(request.path)
 
 
 class RequestCorrelationAndMetricsMiddleware:
@@ -43,7 +55,7 @@ class RequestCorrelationAndMetricsMiddleware:
             if trace_id != "-":
                 response["X-Trace-ID"] = trace_id
 
-            endpoint = _normalize_endpoint(request.path)
+            endpoint = _resolve_endpoint_label(request)
             if not endpoint.endswith("/metrics"):
                 HTTP_REQUESTS_TOTAL.labels(
                     method=request.method,

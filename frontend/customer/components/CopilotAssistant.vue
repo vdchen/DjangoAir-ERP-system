@@ -16,6 +16,27 @@
     <div v-if="error" class="alert alert-danger py-2 small">{{ error }}</div>
     <div v-if="notice" class="alert alert-success py-2 small">{{ notice }}</div>
 
+    <!-- GDPR Art. 6 AI Processing Consent Banner (M-4) -->
+    <div
+      v-if="aiConsentChecked && !aiConsentGranted"
+      id="copilot-consent-banner"
+      class="alert alert-warning d-flex justify-content-between align-items-center flex-wrap gap-2 py-2 small"
+    >
+      <span>
+        <strong>AI Processing Consent Required:</strong> Grant GDPR consent for
+        <code>AI_COPILOT_PROCESSING</code> to let the Disruption Copilot inspect your itinerary and propose rebookings.
+      </span>
+      <button
+        id="copilot-grant-consent-btn"
+        type="button"
+        class="btn btn-dark btn-sm"
+        :disabled="consentLoading"
+        @click="grantAiConsent"
+      >
+        {{ consentLoading ? "Saving..." : "Enable AI Copilot" }}
+      </button>
+    </div>
+
     <!-- Quick Prompt Chips -->
     <div class="d-flex flex-wrap gap-2 mb-3">
       <button
@@ -200,6 +221,9 @@ export default {
       message: "",
       loading: false,
       confirming: false,
+      consentLoading: false,
+      aiConsentChecked: false,
+      aiConsentGranted: true,
       error: "",
       notice: "",
       response: null,
@@ -208,14 +232,39 @@ export default {
     };
   },
   async mounted() {
-    try {
-      this.config = await this.api.request("/copilot/config/");
-    } catch (_err) {
-      // Optional banner metadata
+    const [cfg, consentsRes] = await Promise.all([
+      this.api.request("/copilot/config/").catch(() => null),
+      this.api.request("/privacy/consents/").catch(() => null),
+    ]);
+    if (cfg) {
+      this.config = cfg;
+    }
+    if (consentsRes && Array.isArray(consentsRes.consents)) {
+      const entry = consentsRes.consents.find((c) => c.consent_type === "AI_COPILOT_PROCESSING");
+      this.aiConsentGranted = Boolean(entry && entry.granted);
+      this.aiConsentChecked = true;
     }
   },
   methods: {
     formatDateTime,
+    async grantAiConsent() {
+      this.error = "";
+      this.notice = "";
+      this.consentLoading = true;
+      try {
+        await this.api.request("/privacy/consents/", {
+          method: "POST",
+          body: { consent_type: "AI_COPILOT_PROCESSING", granted: true },
+        });
+        this.aiConsentGranted = true;
+        this.aiConsentChecked = true;
+        this.notice = "AI Copilot processing consent granted.";
+      } catch (err) {
+        this.error = err.message;
+      } finally {
+        this.consentLoading = false;
+      }
+    },
     askPrompt(text) {
       this.message = text;
       this.submitPrompt();
@@ -233,6 +282,10 @@ export default {
         this.response = res;
         this.activeProposal = res.proposal || null;
       } catch (err) {
+        if (err.status === 403 && /consent/i.test(err.message || "")) {
+          this.aiConsentGranted = false;
+          this.aiConsentChecked = true;
+        }
         this.error = err.message;
       } finally {
         this.loading = false;

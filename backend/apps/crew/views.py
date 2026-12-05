@@ -5,6 +5,7 @@ from rest_framework.views import APIView
 
 from apps.accounts.permissions import IsCheckInManagerOrAbove, IsSupervisor
 from apps.flights.models import Flight
+from apps.integrations.pagination import OptionalPageNumberPagination
 
 from .models import CrewMember, FlightCrewAssignment
 from .serializers import (
@@ -18,6 +19,7 @@ from .services import CrewSchedulingError, assign_crew_to_flight, get_flight_cre
 class StaffCrewListCreateView(generics.ListCreateAPIView):
     queryset = CrewMember.objects.all()
     serializer_class = CrewMemberSerializer
+    pagination_class = OptionalPageNumberPagination
 
     def get_permissions(self):
         if self.request.method == "GET":

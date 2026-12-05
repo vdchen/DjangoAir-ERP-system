@@ -8,7 +8,7 @@ import requests
 from django.core.cache import cache
 from django.utils import timezone
 
-from apps.bookings.models import Booking, BookingStatus, Ticket, TicketStatus
+from apps.bookings.models import Booking, BookingStatus, TicketStatus
 from apps.bookings.tasks import expire_unpaid_bookings
 from apps.flights.models import Flight, FlightStatus
 from apps.integrations.models import OutboxEvent, OutboxStatus, WebhookSubscription
@@ -234,4 +234,3 @@ class Migration(migrations.Migration):
     ]
 """
     assert inspect_migration_source(opted_in_migration, "synthetic_safe.py") == []
-    assert Ticket.objects is not None

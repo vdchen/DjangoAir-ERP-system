@@ -17,7 +17,7 @@ class ConsentRecord(models.Model):
 
     id = models.UUIDField(primary_key=True, default=uuid.uuid4, editable=False)
     user = models.ForeignKey(
-        settings.AUTH_USER_MODEL, on_delete=models.CASCADE, related_name="consent_records"
+        settings.AUTH_USER_MODEL, on_delete=models.PROTECT, related_name="consent_records"
     )
     consent_type = models.CharField(
         max_length=40, choices=ConsentType.choices, db_index=True

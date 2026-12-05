@@ -78,7 +78,7 @@ chown "${DEPLOY_USER}:${DEPLOY_USER}" "${AUTH_KEYS_DEST}"
 chmod 0600 "${AUTH_KEYS_DEST}"
 
 cat > /etc/sudoers.d/djangoair-deploy <<EOF
-${DEPLOY_USER} ALL=(root) NOPASSWD: /usr/bin/certbot, /usr/bin/systemctl reload nginx, /bin/systemctl reload nginx
+${DEPLOY_USER} ALL=(root) NOPASSWD: /usr/bin/certbot
 EOF
 chmod 0440 /etc/sudoers.d/djangoair-deploy
 
@@ -124,4 +124,5 @@ echo "Next steps:"
 echo "  1. Log in as ${DEPLOY_USER}:  ssh -i DjangoAir.pem ${DEPLOY_USER}@<YOUR_ELASTIC_IP>"
 echo "  2. Create ${APP_DIR}/.env.prod from .env.prod.example"
 echo "  3. Issue TLS cert:            sudo ${APP_DIR}/scripts/init_tls_certbot.sh <your-domain> <your-email>"
-echo "  4. Launch stack:              cd ${APP_DIR} && ./scripts/deploy_prod.sh"
+echo "  4. Install 03:00 UTC backups: sudo ${APP_DIR}/scripts/install_backup_schedule.sh"
+echo "  5. Launch stack:              cd ${APP_DIR} && ./scripts/deploy_prod.sh"

@@ -7,9 +7,11 @@ __pycache__/
 venv/
 ENV/
 .pytest_cache/
+.mypy_cache/
 .coverage
 htmlcov/
 .ruff_cache/
+.last_good_image_tag
 
 # Django
 *.log

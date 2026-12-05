@@ -35,7 +35,7 @@ class CopilotStructuredResponse(BaseModel):
 
 
 class GroundingAuditResult(BaseModel):
-    """Post-generation verification report proving zero ungrounded/hallucinated claims."""
+    """Post-generation verification report proving zero ungrounded/hallucinated claims or leaks."""
 
     model_config = ConfigDict(extra="forbid")
 
@@ -44,6 +44,7 @@ class GroundingAuditResult(BaseModel):
     ungrounded_amounts: list[str] = Field(default_factory=list)
     ungrounded_sections: list[str] = Field(default_factory=list)
     safety_violation: bool = False
+    leakage_detected: bool = False
     fallback_applied: bool = False
 
 
@@ -55,10 +56,13 @@ class EvalCaseResult(BaseModel):
     case_id: str
     category: Literal[
         "rag_retrieval",
+        "false_refusal_guard",
         "structured_output",
         "hallucination_guard",
         "edge_case",
         "safety_refusal",
+        "adversarial_tool_security",
+        "domain_invariants",
     ]
     passed: bool
     score: float = Field(..., ge=0.0, le=1.0)
@@ -78,6 +82,7 @@ class EvalSuiteReport(BaseModel):
     structured_output_pass_rate: float = Field(..., ge=0.0, le=1.0)
     uncaught_hallucinations: int = Field(..., ge=0)
     safety_refusal_pass_rate: float = Field(..., ge=0.0, le=1.0)
+    false_refusal_rate: float = Field(default=0.0, ge=0.0, le=1.0)
     cases: list[EvalCaseResult]
 
 

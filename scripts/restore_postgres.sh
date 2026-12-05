@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Verified PostgreSQL restore script with SHA-256 integrity check and safety confirmation flag.
+# Verified PostgreSQL restore script with relative SHA-256 integrity check and --confirm guard.
 set -euo pipefail
 
 if [[ $# -lt 2 ]] || [[ "$2" != "--confirm" ]]; then
@@ -14,16 +14,26 @@ if [[ ! -f "${DUMP_FILE}" ]]; then
   exit 1
 fi
 
+if [[ -z "${POSTGRES_PASSWORD:-}" ]]; then
+  echo "[restore] ERROR: POSTGRES_PASSWORD must be explicitly set." >&2
+  exit 1
+fi
+
 if [[ -f "${DUMP_FILE}.sha256" ]]; then
   echo "[restore] Verifying SHA-256 checksum..."
-  sha256sum -c "${DUMP_FILE}.sha256"
+  DUMP_DIR="$(cd "$(dirname "${DUMP_FILE}")" && pwd)"
+  DUMP_NAME="$(basename "${DUMP_FILE}")"
+  (
+    cd "${DUMP_DIR}"
+    sha256sum -c "${DUMP_NAME}.sha256"
+  )
 fi
 
 PGHOST="${POSTGRES_HOST:-postgres}"
 PGPORT="${POSTGRES_PORT:-5432}"
 PGDATABASE="${POSTGRES_DB:-djangoair}"
 PGUSER="${POSTGRES_USER:-djangoair}"
-export PGPASSWORD="${POSTGRES_PASSWORD:-djangoair_secret}"
+export PGPASSWORD="${POSTGRES_PASSWORD}"
 
 echo "[restore] Restoring ${DUMP_FILE} into ${PGDATABASE}@${PGHOST}:${PGPORT}..."
 pg_restore \

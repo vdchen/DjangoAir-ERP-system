@@ -5,6 +5,7 @@ on:
     branches: [main, staging, dev]
   push:
     branches: [main, staging, dev]
+  workflow_call:
 
 concurrency:
   group: ci-${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
@@ -15,7 +16,7 @@ permissions:
 
 jobs:
   backend:
-    name: Backend Lint, Security & Pytest (PostgreSQL + Redis)
+    name: Backend Lint, Typecheck, Security & Pytest (PostgreSQL + Real Redis)
     runs-on: ubuntu-latest
     services:
       postgres:
@@ -46,13 +47,15 @@ jobs:
         with:
           python-version: "3.12"
           cache: pip
-          cache-dependency-path: backend/requirements.txt
-      - name: Install backend dependencies
+          cache-dependency-path: |
+            backend/requirements.txt
+            backend/requirements-dev.txt
+      - name: Install backend runtime + dev dependencies
         working-directory: backend
-        run: pip install -r requirements.txt
+        run: pip install -r requirements-dev.txt
       - name: Lint with ruff
         working-directory: backend
-        run: ruff check .
+        run: ruff check apps config scripts tests
       - name: Static type check (mypy)
         working-directory: backend
         run: mypy apps config
@@ -81,12 +84,22 @@ jobs:
           DJANGO_ALLOWED_HOSTS: "djangoair.example.com"
           POSTGRES_DB: djangoair_test
           POSTGRES_USER: djangoair
-          POSTGRES_PASSWORD: djangoair_secret
+          POSTGRES_PASSWORD: "ci-verified-strong-postgres-password-2026"
           POSTGRES_HOST: 127.0.0.1
           POSTGRES_PORT: 5432
-          REDIS_URL: redis://127.0.0.1:6379/0
+          REDIS_PASSWORD: "ci-verified-strong-redis-password-2026"
+          REDIS_URL: "redis://:ci-verified-strong-redis-password-2026@127.0.0.1:6379/0"
+          REDIS_CACHE_URL: "redis://:ci-verified-strong-redis-password-2026@127.0.0.1:6379/2"
+          WEBHOOK_DEFAULT_SECRET: "ci-verified-strong-webhook-secret-2026"
+          FLASK_SECRET_KEY: "ci-verified-strong-flask-secret-2026"
+          PAYMENT_PROVIDER: "stripe"
+          STRIPE_SECRET_KEY: "sk_test_ci_verified_dummy_key_1234567890"
+          STRIPE_WEBHOOK_SECRET: "whsec_ci_verified_dummy_secret_1234567890"
+          STRIPE_PUBLISHABLE_KEY: "pk_test_ci_verified_dummy_key_1234567890"
+          EMAIL_BACKEND: "django.core.mail.backends.smtp.EmailBackend"
+          EMAIL_HOST: "smtp.example.com"
         run: python manage.py check --deploy --tag security --fail-level WARNING
-      - name: Run pytest with coverage
+      - name: Run pytest with honest coverage (excluding migrations, real PostgreSQL + Redis)
         working-directory: backend
         env:
           DJANGO_SETTINGS_MODULE: config.settings.test
@@ -96,7 +109,9 @@ jobs:
           POSTGRES_HOST: 127.0.0.1
           POSTGRES_PORT: 5432
           REDIS_URL: redis://127.0.0.1:6379/0
-        run: pytest -v --cov=apps --cov-report=term-missing --cov-fail-under=90
+          REDIS_CACHE_URL: redis://127.0.0.1:6379/2
+          USE_REDIS_FOR_TESTS: "1"
+        run: pytest -v --cov=apps --cov=config --cov=scripts --cov-report=term-missing --cov-fail-under=90
       - name: Run AI Copilot LLM & RAG evaluation gate
         working-directory: backend
         env:
@@ -117,33 +132,34 @@ jobs:
       - uses: actions/setup-python@v7
         with:
           python-version: "3.12"
-      - name: Test mobile_ws (with coverage gate)
+      - name: Test mobile_ws (with >=85% coverage gate)
         working-directory: services/mobile_ws
         run: |
-          pip install -r requirements.txt
-          pytest -v --cov=app --cov-report=term-missing --cov-fail-under=70
-      - name: Test webhook_mock (with coverage gate)
+          pip install -r requirements-dev.txt
+          pytest -v --cov=app --cov-report=term-missing --cov-fail-under=85
+      - name: Test webhook_mock (with >=90% coverage gate)
         working-directory: services/webhook_mock
         run: |
-          pip install -r requirements.txt
+          pip install -r requirements-dev.txt
           pytest -v --cov=app --cov-report=term-missing --cov-fail-under=90
 
   frontend-build:
-    name: Frontend Unit Tests & Webpack Production Build
+    name: Frontend Vue Component Tests & Production Webpack Build
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
       - uses: actions/setup-node@v7
         with:
           node-version: "22"
-      - name: Install, unit test (Vitest), and build both SPAs
+      - name: Install, unit test (Vitest + Vue Test Utils), and verify prod bundles
         working-directory: frontend
         run: |
-          npm install
+          npm ci
           npm test
-          npm run build
+          ENABLE_DEMO_CREDS=false npm run build
           test -f dist/customer/index.html
           test -f dist/staff/index.html
+          ! grep -rnE "Gate123!|Checkin123!|Supervisor123!|Customer123!" dist/
 
   docker-validate:
     name: Multi-Environment Docker Compose Validation
@@ -156,7 +172,7 @@ jobs:
           docker compose -f docker-compose.yml -f docker-compose.dev.yml config -q
           docker compose -f docker-compose.yml -f docker-compose.test.yml config -q
           docker compose -f docker-compose.yml -f docker-compose.staging.yml config -q
-          docker compose -f docker-compose.yml -f docker-compose.prod.yml config -q
+          docker compose -f docker-compose.yml -f docker-compose.prod.yml --profile backups --profile observability config -q
 
   docker-build-check:
     name: PR Docker Build Check (${{ matrix.service }})
@@ -222,18 +238,34 @@ jobs:
         run: docker compose down -v
 
   trivy-scan:
-    name: Container Vulnerability Scan (Trivy)
+    name: Container Vulnerability Scan (${{ matrix.service }})
     runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - service: backend
+            context: ./backend
+            dockerfile: ./backend/Dockerfile
+          - service: nginx
+            context: .
+            dockerfile: ./nginx/Dockerfile
+          - service: mobile_ws
+            context: ./services/mobile_ws
+            dockerfile: ./services/mobile_ws/Dockerfile
+          - service: webhook_mock
+            context: ./services/webhook_mock
+            dockerfile: ./services/webhook_mock/Dockerfile
     steps:
       - uses: actions/checkout@v7
-      - name: Build backend container image for CVE scanning
-        run: docker build -t djangoair-backend:ci ./backend
-      - name: Run Trivy vulnerability scanner (fixable CRITICAL/HIGH)
+      - name: Build ${{ matrix.service }} container image for CVE scanning
+        run: docker build -t djangoair-${{ matrix.service }}:ci -f ${{ matrix.dockerfile }} ${{ matrix.context }}
+      - name: Run blocking Trivy vulnerability scanner (fixable CRITICAL/HIGH)
         uses: aquasecurity/trivy-action@v0.36.0
         with:
-          image-ref: djangoair-backend:ci
+          image-ref: djangoair-${{ matrix.service }}:ci
           format: table
           ignore-unfixed: true
           vuln-type: os,library
           severity: CRITICAL,HIGH
-          exit-code: "0"
+          exit-code: "1"

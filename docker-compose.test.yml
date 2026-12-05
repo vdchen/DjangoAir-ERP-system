@@ -27,5 +27,7 @@ services:
       POSTGRES_USER: djangoair_test
       POSTGRES_PASSWORD: djangoair_test_secret
       POSTGRES_HOST: postgres
+      USE_REDIS_FOR_TESTS: "1"
+      REDIS_CACHE_URL: redis://redis:6379/2
       COVERAGE_FILE: /tmp/.coverage
-    command: pytest -v --cov=apps --cov-report=term-missing --cov-fail-under=90
+    command: pytest -v --cov=apps --cov=config --cov=scripts --cov-report=term-missing --cov-fail-under=90

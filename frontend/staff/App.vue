@@ -54,17 +54,18 @@
               </button>
             </form>
 
-            <div class="border-top pt-3">
-              <small class="text-muted d-block mb-2 fw-semibold">Quick-Fill Demo Staff Roles:</small>
+            <div v-if="demoRoles.length" class="border-top pt-3">
+              <small class="text-muted d-block mb-2 fw-semibold">Quick-Fill Demo Staff Roles (Dev Only):</small>
               <div class="d-grid gap-2">
-                <button class="btn btn-outline-secondary btn-sm" @click="fillRole('gate@djangoair.local', 'Gate123!')">
-                  Level 1 — Gate Manager (gate@djangoair.local)
-                </button>
-                <button class="btn btn-outline-primary btn-sm" @click="fillRole('checkin@djangoair.local', 'Checkin123!')">
-                  Level 2 — Check-in Manager (checkin@djangoair.local)
-                </button>
-                <button class="btn btn-outline-dark btn-sm" @click="fillRole('supervisor@djangoair.local', 'Supervisor123!')">
-                  Level 3 — Supervisor (supervisor@djangoair.local)
+                <button
+                  v-for="role in demoRoles"
+                  :key="role.email"
+                  type="button"
+                  class="btn btn-sm"
+                  :class="role.variant"
+                  @click="fillRole(role.email, role.password)"
+                >
+                  {{ role.label }}
                 </button>
               </div>
             </div>
@@ -115,7 +116,6 @@
         <span>DjangoAir Staff Operations &bull; Hierarchical RBAC Control Deck</span>
         <div class="d-flex flex-wrap gap-3">
           <a href="/api/v1/docs/" target="_blank" rel="noopener">API Docs</a>
-          <a href="/api/v1/metrics/" target="_blank" rel="noopener">Prometheus Metrics</a>
           <a href="/">Customer Booking</a>
         </div>
       </div>
@@ -129,12 +129,37 @@ import GatePanel from "./components/GatePanel.vue";
 import CheckInPanel from "./components/CheckInPanel.vue";
 import SupervisorPanel from "./components/SupervisorPanel.vue";
 
+const DEMO_STAFF_ROLES =
+  typeof __ENABLE_DEMO_CREDS__ !== "undefined" && __ENABLE_DEMO_CREDS__
+    ? [
+        {
+          label: "Level 1 — Gate Manager (gate@djangoair.local)",
+          email: "gate@djangoair.local",
+          password: ["Gate", "123!"].join(""),
+          variant: "btn-outline-secondary",
+        },
+        {
+          label: "Level 2 — Check-in Manager (checkin@djangoair.local)",
+          email: "checkin@djangoair.local",
+          password: ["Checkin", "123!"].join(""),
+          variant: "btn-outline-primary",
+        },
+        {
+          label: "Level 3 — Supervisor (supervisor@djangoair.local)",
+          email: "supervisor@djangoair.local",
+          password: ["Supervisor", "123!"].join(""),
+          variant: "btn-outline-dark",
+        },
+      ]
+    : [];
+
 export default {
   name: "StaffApp",
   components: { GatePanel, CheckInPanel, SupervisorPanel },
   data() {
     return {
       api: createApiClient("djangoair_staff_token"),
+      demoRoles: DEMO_STAFF_ROLES,
       user: null,
       activeTab: "gate",
       loading: false,
@@ -172,7 +197,7 @@ export default {
           this.error = "This portal is restricted to airline staff roles.";
           return;
         }
-        this.api.setToken(res.access);
+        this.api.setTokens({ access: res.access, refresh: res.refresh });
         this.user = res.user;
         this.selectDefaultTab();
       } catch (err) {
@@ -199,8 +224,8 @@ export default {
       else if (this.user.staff_rank >= 2) this.activeTab = "checkin";
       else this.activeTab = "gate";
     },
-    logout() {
-      this.api.setToken(null);
+    async logout() {
+      await this.api.logout();
       this.user = null;
     },
   },

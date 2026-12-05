@@ -1,13 +1,36 @@
 from dataclasses import dataclass
 
-import requests
 from django.conf import settings
 from django.db import transaction
-from rest_framework.exceptions import AuthenticationFailed, ValidationError
+from google.auth.transport import requests as google_requests
+from google.oauth2 import id_token as google_id_token
+
+from apps.integrations.exceptions import (
+    DomainAuthenticationError as AuthenticationFailed,
+)
+from apps.integrations.exceptions import (
+    DomainConflictError,
+)
+from apps.integrations.exceptions import (
+    DomainValidationError as ValidationError,
+)
 
 from .models import CustomerProfile, SocialAccount, SocialProvider, User, UserRole
 
-GOOGLE_TOKENINFO_URL = "https://oauth2.googleapis.com/tokeninfo"
+ALLOWED_GOOGLE_ISSUERS = frozenset({"accounts.google.com", "https://accounts.google.com"})
+
+
+class GoogleAccountLinkConflictError(DomainConflictError):
+    """Raised when unauthenticated Google login matches an existing password-protected account (OWASP H-5)."""
+
+    def __init__(
+        self,
+        detail: str = (
+            "An account with this email already exists with a password. "
+            "Sign in with your password and link Google from your Personal Cabinet."
+        ),
+    ) -> None:
+        super().__init__(detail, status_code=409)
 
 
 @dataclass
@@ -20,28 +43,33 @@ class GoogleIdentity:
     is_mock: bool = False
 
 
-def verify_google_id_token(id_token: str) -> GoogleIdentity:
-    """Verify a real Google OAuth2 ID token against Google's tokeninfo endpoint."""
+def verify_google_id_token(id_token_str: str) -> GoogleIdentity:
+    """Verify a real Google OAuth2 ID token locally via Google JWKS (no /tokeninfo query-string leak)."""
     if not settings.GOOGLE_OAUTH_CLIENT_ID:
         raise ValidationError(
             {"detail": "Google OAuth2 client ID is not configured on this server."}
         )
+    if not id_token_str or not id_token_str.strip():
+        raise AuthenticationFailed("Invalid or empty Google ID token.")
+
     try:
-        resp = requests.get(
-            GOOGLE_TOKENINFO_URL,
-            params={"id_token": id_token},
-            timeout=5,
+        payload = google_id_token.verify_oauth2_token(
+            id_token_str,
+            google_requests.Request(),
+            audience=settings.GOOGLE_OAUTH_CLIENT_ID,
         )
-    except requests.RequestException as exc:
-        raise AuthenticationFailed("Unable to reach Google OAuth verification service.") from exc
+    except ValueError as exc:
+        raise AuthenticationFailed("Invalid or expired Google ID token.") from exc
+    except Exception as exc:
+        raise AuthenticationFailed("Unable to verify Google ID token.") from exc
 
-    if resp.status_code != 200:
-        raise AuthenticationFailed("Invalid or expired Google ID token.")
-
-    payload = resp.json()
+    issuer = (payload.get("iss") or "").strip()
+    if issuer not in ALLOWED_GOOGLE_ISSUERS:
+        raise AuthenticationFailed("Invalid Google token issuer.")
     if payload.get("aud") != settings.GOOGLE_OAUTH_CLIENT_ID:
         raise AuthenticationFailed("Google token audience mismatch.")
-    if str(payload.get("email_verified", "")).lower() != "true":
+    email_verified = payload.get("email_verified")
+    if email_verified is not True and str(email_verified).lower() != "true":
         raise AuthenticationFailed("Google account email is not verified.")
 
     email = (payload.get("email") or "").strip().lower()
@@ -52,9 +80,9 @@ def verify_google_id_token(id_token: str) -> GoogleIdentity:
     return GoogleIdentity(
         uid=uid,
         email=email,
-        first_name=payload.get("given_name", ""),
-        last_name=payload.get("family_name", ""),
-        picture=payload.get("picture", ""),
+        first_name=str(payload.get("given_name") or ""),
+        last_name=str(payload.get("family_name") or ""),
+        picture=str(payload.get("picture") or ""),
         is_mock=False,
     )
 
@@ -79,23 +107,23 @@ def verify_dev_mock_google_identity(
 
 @transaction.atomic
 def authenticate_or_link_google_user(identity: GoogleIdentity) -> tuple[User, bool]:
-    """Find an existing linked SocialAccount, link by matching email, or create a new customer."""
+    """Authenticate an existing Google link, create a new Google customer, or refuse pre-hijacking password accounts."""
     existing_link = (
         SocialAccount.objects.select_related("user")
         .filter(provider=SocialProvider.GOOGLE, provider_uid=identity.uid)
         .first()
     )
     if existing_link:
-        user = existing_link.user
-        if not user.is_active:
+        linked_user = existing_link.user
+        if not linked_user.is_active:
             raise AuthenticationFailed("Account is disabled.")
-        if user.role != UserRole.CUSTOMER or user.is_staff or user.is_superuser:
+        if linked_user.role != UserRole.CUSTOMER or linked_user.is_staff or linked_user.is_superuser:
             raise AuthenticationFailed("Google sign-in is only available for customer accounts.")
-        return user, False
+        return linked_user, False
 
-    user = User.objects.filter(email=identity.email).first()
+    existing_user = User.objects.filter(email__iexact=identity.email).first()
     created = False
-    if not user:
+    if existing_user is None:
         user = User.objects.create_user(
             email=identity.email,
             password=None,
@@ -105,10 +133,14 @@ def authenticate_or_link_google_user(identity: GoogleIdentity) -> tuple[User, bo
         )
         created = True
     else:
+        user = existing_user
         if not user.is_active:
             raise AuthenticationFailed("Account is disabled.")
         if user.role != UserRole.CUSTOMER or user.is_staff or user.is_superuser:
             raise AuthenticationFailed("Google sign-in is only available for customer accounts.")
+        # OWASP H-5 (Q5=A): Refuse silent auto-link onto existing password-protected accounts
+        if user.has_usable_password():
+            raise GoogleAccountLinkConflictError()
         CustomerProfile.objects.get_or_create(user=user)
 
     SocialAccount.objects.update_or_create(
@@ -124,3 +156,39 @@ def authenticate_or_link_google_user(identity: GoogleIdentity) -> tuple[User, bo
         },
     )
     return user, created
+
+
+@transaction.atomic
+def link_google_account_for_user(user: User, identity: GoogleIdentity) -> SocialAccount:
+    """Explicitly link a verified Google identity to an already-authenticated customer account."""
+    if not user.is_active:
+        raise AuthenticationFailed("Account is disabled.")
+    if user.role != UserRole.CUSTOMER or user.is_staff or user.is_superuser:
+        raise AuthenticationFailed("Google account linking is only available for customer accounts.")
+    if user.email.strip().lower() != identity.email.strip().lower():
+        raise ValidationError(
+            {"detail": "Google account email must match your logged-in DjangoAir account email."}
+        )
+
+    existing_link = SocialAccount.objects.filter(
+        provider=SocialProvider.GOOGLE, provider_uid=identity.uid
+    ).first()
+    if existing_link and existing_link.user_id != user.id:
+        raise GoogleAccountLinkConflictError(
+            detail="This Google account is already linked to another DjangoAir user."
+        )
+
+    CustomerProfile.objects.get_or_create(user=user)
+    social, _ = SocialAccount.objects.update_or_create(
+        provider=SocialProvider.GOOGLE,
+        provider_uid=identity.uid,
+        defaults={
+            "user": user,
+            "extra_data": {
+                "email": identity.email,
+                "picture": identity.picture,
+                "mock": identity.is_mock,
+            },
+        },
+    )
+    return social

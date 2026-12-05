@@ -23,6 +23,9 @@ services:
     environment:
       APP_ENV: staging
       DJANGO_SETTINGS_MODULE: config.settings.staging
+    command: >
+      sh -c "python manage.py migrate --noinput &&
+      exec gunicorn config.wsgi:application --config config/gunicorn_conf.py --bind 0.0.0.0:8000 --worker-class gthread --workers $${GUNICORN_WORKERS:-2} --threads $${GUNICORN_THREADS:-4} --timeout 60 --graceful-timeout 30"
     healthcheck:
       test: ["CMD", "curl", "-fsS", "-H", "X-Forwarded-Proto: https", "-H", "Host: localhost", "http://127.0.0.1:8000/api/v1/health/ready/"]
       interval: 10s
@@ -47,6 +50,7 @@ services:
     environment:
       APP_ENV: staging
       DJANGO_SETTINGS_MODULE: config.settings.staging
+    command: celery -A config worker --loglevel=info --concurrency=2 --prefetch-multiplier=1
     restart: unless-stopped
     deploy:
       resources:
@@ -54,10 +58,29 @@ services:
           cpus: "0.75"
           memory: 384M
 
+  celery_beat:
+    image: ghcr.io/${GHCR_REPO:-vdchen/djangoair-erp-system}/backend:${IMAGE_TAG:-staging}
+    env_file: !override
+      - ${ENV_FILE:-.env.staging.example}
+    environment:
+      APP_ENV: staging
+      DJANGO_SETTINGS_MODULE: config.settings.staging
+    command: celery -A config beat --loglevel=info --schedule=/var/lib/celerybeat/celerybeat-schedule
+    volumes:
+      - celery_beat_staging_data:/var/lib/celerybeat
+    restart: unless-stopped
+    deploy:
+      resources:
+        limits:
+          cpus: "0.5"
+          memory: 192M
+
   mobile_ws:
     image: ghcr.io/${GHCR_REPO:-vdchen/djangoair-erp-system}/mobile_ws:${IMAGE_TAG:-staging}
     env_file: !override
       - ${ENV_FILE:-.env.staging.example}
+    environment:
+      APP_ENV: staging
     restart: unless-stopped
     deploy:
       resources:
@@ -69,6 +92,8 @@ services:
     image: ghcr.io/${GHCR_REPO:-vdchen/djangoair-erp-system}/webhook_mock:${IMAGE_TAG:-staging}
     env_file: !override
       - ${ENV_FILE:-.env.staging.example}
+    environment:
+      APP_ENV: staging
     restart: unless-stopped
     deploy:
       resources:
@@ -84,3 +109,6 @@ services:
         limits:
           cpus: "0.5"
           memory: 128M
+
+volumes:
+  celery_beat_staging_data:
