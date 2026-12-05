@@ -1,6 +1,8 @@
+from django.conf import settings
 from rest_framework import serializers
 
 from .models import OutboxEvent, WebhookDelivery, WebhookSubscription
+from .ssrf import SSRFBlockedError, validate_webhook_url
 
 
 class WebhookSubscriptionSerializer(serializers.ModelSerializer):
@@ -9,6 +11,16 @@ class WebhookSubscriptionSerializer(serializers.ModelSerializer):
         fields = ["id", "name", "target_url", "secret", "events", "is_active", "created_at"]
         read_only_fields = ["id", "created_at"]
         extra_kwargs = {"secret": {"write_only": True}}
+
+    def validate_target_url(self, value: str) -> str:
+        try:
+            validate_webhook_url(
+                value,
+                resolve_dns=not bool(getattr(settings, "WEBHOOK_ALLOW_PRIVATE_URLS", False)),
+            )
+        except SSRFBlockedError as exc:
+            raise serializers.ValidationError(str(exc)) from exc
+        return value
 
 
 class WebhookDeliverySerializer(serializers.ModelSerializer):

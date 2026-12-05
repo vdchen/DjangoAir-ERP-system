@@ -134,7 +134,7 @@ def test_email_log_redacts_temporary_guest_password(
     assert pay.status_code == 200
     log = EmailLog.objects.filter(recipient="guest.redact@example.com").first()
     assert log is not None
-    assert "Temporary Password: [REDACTED]" in log.body_preview
+    assert "token=[REDACTED_TOKEN]" in log.body_preview
     assert "Air-" not in log.body_preview
 
 

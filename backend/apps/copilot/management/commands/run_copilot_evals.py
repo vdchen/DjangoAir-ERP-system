@@ -33,9 +33,15 @@ class Command(BaseCommand):
             default="",
             help="Optional path to write full JSON EvalSuiteReport.",
         )
+        parser.add_argument(
+            "--live-llm",
+            action="store_true",
+            default=False,
+            help="Also execute live OpenAI/Gemini probe when an LLM provider API key is configured.",
+        )
 
     def handle(self, *args, **options):
-        report = run_copilot_evaluation_suite()
+        report = run_copilot_evaluation_suite(live_llm=bool(options.get("live_llm")))
 
         self.stdout.write("=== DjangoAir AI Copilot Evaluation Scorecard ===")
         self.stdout.write(
@@ -47,6 +53,7 @@ class Command(BaseCommand):
         self.stdout.write(f"Structured:   {report.structured_output_pass_rate * 100:.1f}%")
         self.stdout.write(f"Uncaught Hallucinations: {report.uncaught_hallucinations}")
         self.stdout.write(f"Safety Refusal:          {report.safety_refusal_pass_rate * 100:.1f}%")
+        self.stdout.write(f"False Refusal Rate:      {report.false_refusal_rate * 100:.1f}%")
 
         for case in report.cases:
             marker = "PASS" if case.passed else "FAIL"
@@ -68,6 +75,8 @@ class Command(BaseCommand):
             failures.append(f"RAG MRR {report.rag_mrr:.4f} < {options['min_mrr']:.4f}")
         if report.uncaught_hallucinations > 0:
             failures.append(f"Uncaught hallucinations: {report.uncaught_hallucinations}")
+        if report.false_refusal_rate > 0.0:
+            failures.append(f"False refusal rate: {report.false_refusal_rate:.4f}")
         if report.overall_pass_rate < options["min_pass_rate"]:
             failures.append(
                 f"Overall pass rate {report.overall_pass_rate:.4f} < {options['min_pass_rate']:.4f}"

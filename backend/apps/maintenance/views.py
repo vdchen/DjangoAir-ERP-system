@@ -4,6 +4,7 @@ from rest_framework.views import APIView
 
 from apps.accounts.permissions import IsCheckInManagerOrAbove, IsSupervisor
 from apps.fleet.serializers import AirplaneSerializer
+from apps.integrations.pagination import OptionalPageNumberPagination
 
 from .models import MaintenanceLog
 from .serializers import (
@@ -30,6 +31,10 @@ class StaffMaintenanceLogListCreateView(APIView):
         airplane_id = request.query_params.get("airplane_id")
         if airplane_id:
             qs = qs.filter(airplane_id=airplane_id)
+        paginator = OptionalPageNumberPagination()
+        page = paginator.paginate_queryset(qs, request, view=self)
+        if page is not None:
+            return paginator.get_paginated_response(MaintenanceLogSerializer(page, many=True).data)
         return Response(MaintenanceLogSerializer(qs, many=True).data)
 
     def post(self, request):

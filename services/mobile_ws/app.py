@@ -1,6 +1,8 @@
 import json
 import logging
 import os
+import threading
+from collections.abc import Mapping
 
 ASYNC_MODE = os.environ.get("SOCKETIO_ASYNC_MODE", "gevent")
 if ASYNC_MODE == "gevent":
@@ -8,6 +10,7 @@ if ASYNC_MODE == "gevent":
 
     monkey.patch_all()
 
+import jwt  # noqa: E402
 import redis  # noqa: E402
 from flask import Flask, jsonify, render_template, request  # noqa: E402
 from flask_socketio import SocketIO, emit, join_room, leave_room  # noqa: E402
@@ -19,89 +22,300 @@ APP_ENV = os.environ.get("APP_ENV", "dev")
 REDIS_URL = os.environ.get("REDIS_URL", "redis://redis:6379/0")
 REDIS_EVENTS_CHANNEL = os.environ.get("REDIS_EVENTS_CHANNEL", "djangoair:events")
 _raw_cors = os.environ.get("CORS_ALLOWED_ORIGINS", "").strip()
-CORS_ORIGINS = [o.strip() for o in _raw_cors.split(",") if o.strip()] if _raw_cors else ("*" if APP_ENV != "prod" else [])
+CORS_ORIGINS = (
+    [o.strip() for o in _raw_cors.split(",") if o.strip()]
+    if _raw_cors
+    else ("*" if APP_ENV != "prod" else [])
+)
 
-app = Flask(__name__)
+_FORBIDDEN_PREFIXES = ("CHANGE_ME_", "djangoair-insecure")
+_STAFF_ROLES = frozenset({"GATE_MANAGER", "CHECKIN_MANAGER", "SUPERVISOR"})
+_PII_SENSITIVE_KEYS = frozenset(
+    {
+        "document_number",
+        "passport_number",
+        "date_of_birth",
+        "contact_email",
+        "email",
+        "password",
+        "temp_password",
+        "access_token",
+        "card_number",
+        "cvv",
+        "secret",
+        "passenger_name",
+        "first_name",
+        "last_name",
+        "full_name",
+        "staff_email",
+    }
+)
+_PUBLIC_FLIGHT_KEYS = frozenset({"flight_number", "status", "gate", "departure_time", "arrival_time"})
+
+
+def _is_placeholder(value: str) -> bool:
+    stripped = (value or "").strip()
+    return not stripped or stripped.startswith(_FORBIDDEN_PREFIXES)
+
+
+def validate_runtime_config(env: Mapping[str, str] | None = None) -> None:
+    """Fail fast in production if Flask or Django JWT signing secrets are missing/default."""
+    source = env if env is not None else os.environ
+    current_env = (source.get("APP_ENV") or APP_ENV).strip().lower()
+    if current_env != "prod":
+        return
+
+    flask_secret = source.get("FLASK_SECRET_KEY", "")
+    if _is_placeholder(flask_secret) or flask_secret == "mobile-ws-dev-secret" or len(flask_secret) < 16:
+        raise RuntimeError(
+            "FLASK_SECRET_KEY must be set to a strong (>=16 char) non-default value in production."
+        )
+
+    django_secret = source.get("DJANGO_SECRET_KEY", "")
+    if _is_placeholder(django_secret) or len(django_secret) < 32:
+        raise RuntimeError(
+            "DJANGO_SECRET_KEY must be set to a strong (>=32 char) non-default value in production."
+        )
+
+
+validate_runtime_config()
+
+app = Flask(__name__, static_url_path="/mobile-mock/static")
 app.config["SECRET_KEY"] = os.environ.get("FLASK_SECRET_KEY", "mobile-ws-dev-secret")
-socketio = SocketIO(app, cors_allowed_origins=CORS_ORIGINS, async_mode=ASYNC_MODE, manage_session=False)
+_message_queue = REDIS_URL if ASYNC_MODE != "threading" else None
+socketio = SocketIO(
+    app,
+    cors_allowed_origins=CORS_ORIGINS,
+    async_mode=ASYNC_MODE,
+    manage_session=False,
+    message_queue=_message_queue,
+)
 
 recent_events: list[dict] = []
 MAX_EVENTS = 50
+_events_lock = threading.Lock()
+_sid_claims: dict[str, dict] = {}
+
+
+def _current_env() -> str:
+    return (os.environ.get("APP_ENV") or APP_ENV).strip().lower()
+
+
+def _get_django_secret() -> str:
+    return os.environ.get("DJANGO_SECRET_KEY", "djangoair-insecure-dev-secret-key-min-32-bytes")
+
+
+def verify_access_token(raw_token: str | None) -> dict | None:
+    """Verify a Django SimpleJWT HS256 access token and return decoded claims or None."""
+    token = (raw_token or "").strip()
+    if not token:
+        return None
+    if token.lower().startswith("bearer "):
+        token = token[7:].strip()
+    try:
+        claims = jwt.decode(
+            token,
+            _get_django_secret(),
+            algorithms=["HS256"],
+            options={"require": ["exp"]},
+        )
+    except jwt.PyJWTError:
+        return None
+    if claims.get("token_type", "access") != "access":
+        return None
+    return claims
+
+
+def is_supervisor_claims(claims: dict | None) -> bool:
+    return bool(claims and (claims.get("is_superuser") or claims.get("role") == "SUPERVISOR"))
+
+
+def is_staff_claims(claims: dict | None) -> bool:
+    return bool(claims and (claims.get("is_superuser") or claims.get("role") in _STAFF_ROLES))
+
+
+def redact_pii(obj):
+    """Recursively redact sensitive passenger/staff PII keys from event payloads."""
+    if isinstance(obj, dict):
+        cleaned = {}
+        for key, value in obj.items():
+            if str(key).lower() in _PII_SENSITIVE_KEYS:
+                cleaned[key] = "[REDACTED]"
+            else:
+                cleaned[key] = redact_pii(value)
+        return cleaned
+    if isinstance(obj, list):
+        return [redact_pii(item) for item in obj]
+    return obj
+
+
+def _public_flight_envelope(envelope: dict) -> dict:
+    """Strip passenger/booking details from public flight-status room broadcasts (C-3)."""
+    data = envelope.get("data", {}) if isinstance(envelope, dict) else {}
+    safe_data = {
+        key: data[key]
+        for key in _PUBLIC_FLIGHT_KEYS
+        if isinstance(data, dict) and key in data
+    }
+    return {
+        "event": envelope.get("event", "flight.update") if isinstance(envelope, dict) else "flight.update",
+        "timestamp": envelope.get("timestamp") if isinstance(envelope, dict) else None,
+        "data": safe_data,
+    }
 
 
 def broadcast_domain_event(envelope: dict) -> None:
-    """Broadcast a domain event envelope to global, flight, and ticket rooms."""
-    recent_events.insert(0, envelope)
-    del recent_events[MAX_EVENTS:]
+    """Broadcast a sanitized domain event envelope to privileged and scoped rooms."""
+    if not isinstance(envelope, dict):
+        return
 
-    data = envelope.get("data", {}) if isinstance(envelope, dict) else {}
-    socketio.emit("flight_event", envelope, room="all_events")
+    sanitized = redact_pii(envelope)
+    with _events_lock:
+        recent_events.insert(0, sanitized)
+        del recent_events[MAX_EVENTS:]
 
+    data = envelope.get("data", {}) if isinstance(envelope.get("data"), dict) else {}
+
+    # Privileged SUPERVISOR-only all_events stream (never joined anonymously!)
+    socketio.emit("flight_event", sanitized, room="all_events")
+
+    # Public flight operational status room (strictly stripped of passenger/booking PII)
     flight_number = data.get("flight_number")
     if flight_number:
-        socketio.emit("flight_event", envelope, room=f"flight:{flight_number}")
+        socketio.emit(
+            "flight_event",
+            _public_flight_envelope(envelope),
+            room=f"flight:{flight_number}",
+        )
 
+    # Scoped ticket rooms (sanitized of raw passport/DOB/email)
     ticket_code = data.get("ticket_code")
     if ticket_code:
-        socketio.emit("flight_event", envelope, room=f"ticket:{ticket_code}")
+        socketio.emit("flight_event", sanitized, room=f"ticket:{ticket_code}")
 
     for code in data.get("ticket_codes", []) or []:
-        socketio.emit("flight_event", envelope, room=f"ticket:{code}")
+        socketio.emit("flight_event", sanitized, room=f"ticket:{code}")
 
 
-def redis_listener() -> None:
+def _drain_pubsub_once(pubsub) -> int:
+    """Read one blocking message plus any immediately queued burst messages without throttling."""
+    processed = 0
+    message = pubsub.get_message(timeout=1.0)
+    while message is not None:
+        if message.get("data") is not None:
+            raw = message.get("data")
+            if isinstance(raw, bytes):
+                raw = raw.decode("utf-8")
+            try:
+                envelope = json.loads(raw)
+                broadcast_domain_event(envelope)
+                processed += 1
+            except (ValueError, TypeError) as exc:
+                logger.warning("Invalid event payload: %s", exc)
+        # Drain queued burst messages immediately (removes legacy 20 msg/s sleep(0.05) bottleneck)
+        message = pubsub.get_message(timeout=0.0)
+    return processed
+
+
+def redis_listener(stop_event: threading.Event | None = None) -> None:
     """Subscribe to DjangoAir Redis Pub/Sub events and push them over WebSockets."""
-    while True:
+    while stop_event is None or not stop_event.is_set():
+        client = None
+        pubsub = None
         try:
             client = redis.Redis.from_url(REDIS_URL)
             pubsub = client.pubsub(ignore_subscribe_messages=True)
             pubsub.subscribe(REDIS_EVENTS_CHANNEL)
             logger.info("Subscribed to Redis channel %s", REDIS_EVENTS_CHANNEL)
-            while True:
-                message = pubsub.get_message(timeout=1.0)
-                if message and message.get("data") is not None:
-                    raw = message.get("data")
-                    if isinstance(raw, bytes):
-                        raw = raw.decode("utf-8")
-                    try:
-                        envelope = json.loads(raw)
-                        broadcast_domain_event(envelope)
-                    except Exception as exc:
-                        logger.warning("Invalid event payload: %s", exc)
-                socketio.sleep(0.05)
-        except Exception as exc:
+            while stop_event is None or not stop_event.is_set():
+                _drain_pubsub_once(pubsub)
+                socketio.sleep(0)
+        except (redis.RedisError, OSError, RuntimeError) as exc:
             logger.warning("Redis listener error (retrying): %s", exc)
+            if stop_event is not None and stop_event.is_set():
+                break
             socketio.sleep(3)
+        finally:
+            if pubsub is not None:
+                try:
+                    pubsub.close()
+                except (redis.RedisError, OSError) as close_exc:
+                    logger.debug("Ignoring pubsub close error: %s", close_exc)
+            if client is not None:
+                try:
+                    client.close()
+                except (redis.RedisError, OSError) as close_exc:
+                    logger.debug("Ignoring redis client close error: %s", close_exc)
 
 
 @app.route("/mobile-mock/")
 @app.route("/")
 def index():
-    return render_template("index.html", recent_events=recent_events)
+    return render_template("index.html", app_env=_current_env())
 
 
 @app.route("/mobile-mock/health")
 @app.route("/health")
 def health():
-    return jsonify({"status": "ok", "service": "mobile_ws", "cached_events": len(recent_events)})
+    with _events_lock:
+        cached = len(recent_events)
+    return jsonify({"status": "ok", "service": "mobile_ws", "cached_events": cached})
 
 
 @app.route("/mobile-mock/events", methods=["GET", "POST"])
 def mock_events():
-    """GET recent mobile push events or POST a simulated event for testing."""
+    """GET recent sanitized push events (staff-authenticated in prod) or POST a dev test event."""
+    in_prod = _current_env() == "prod"
+
     if request.method == "POST":
-        if os.environ.get("APP_ENV", APP_ENV) == "prod":
+        if in_prod:
             return jsonify({"error": "Mock event injection is disabled in production"}), 403
         envelope = request.get_json(silent=True) or {}
         broadcast_domain_event(envelope)
-        return jsonify({"broadcasted": True, "event": envelope}), 200
-    return jsonify({"events": recent_events}), 200
+        return jsonify({"broadcasted": True, "event": redact_pii(envelope)}), 200
+
+    if in_prod:
+        claims = verify_access_token(request.headers.get("Authorization"))
+        if claims is None:
+            return jsonify({"error": "Authentication required to read production events"}), 401
+        if not is_staff_claims(claims):
+            return jsonify({"error": "Staff privileges required to read production events"}), 403
+
+    with _events_lock:
+        snapshot = list(recent_events)
+    return jsonify({"events": snapshot}), 200
 
 
 @socketio.on("connect")
-def handle_connect():
-    join_room("all_events")
-    emit("connected", {"message": "Connected to DjangoAir Mobile WebSocket API"})
+def handle_connect(auth=None):
+    token = None
+    if isinstance(auth, dict):
+        token = auth.get("token")
+    if not token:
+        token = request.headers.get("Authorization") or request.args.get("token")
+
+    claims = verify_access_token(token)
+    sid = getattr(request, "sid", None)
+    if claims and sid:
+        _sid_claims[sid] = claims
+        if is_supervisor_claims(claims):
+            join_room("all_events")
+
+    emit(
+        "connected",
+        {
+            "message": "Connected to DjangoAir Mobile WebSocket API",
+            "authenticated": bool(claims),
+            "all_events_joined": is_supervisor_claims(claims),
+        },
+    )
+
+
+@socketio.on("disconnect")
+def handle_disconnect():
+    sid = getattr(request, "sid", None)
+    if sid:
+        _sid_claims.pop(sid, None)
 
 
 @socketio.on("subscribe_flight")
@@ -125,10 +339,16 @@ def handle_unsubscribe_flight(payload):
 @socketio.on("subscribe_ticket")
 def handle_subscribe_ticket(payload):
     ticket_code = (payload or {}).get("ticket_code", "").strip()
-    if ticket_code:
-        room = f"ticket:{ticket_code}"
-        join_room(room)
-        emit("subscribed", {"room": room, "ticket_code": ticket_code})
+    if not ticket_code:
+        return
+    sid = getattr(request, "sid", None)
+    claims = _sid_claims.get(sid) if sid else None
+    if _current_env() == "prod" and claims is None:
+        emit("error", {"detail": "Authentication required to subscribe to ticket updates in production."})
+        return
+    room = f"ticket:{ticket_code}"
+    join_room(room)
+    emit("subscribed", {"room": room, "ticket_code": ticket_code})
 
 
 @socketio.on("ping_mobile")

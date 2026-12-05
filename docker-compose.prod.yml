@@ -1,6 +1,8 @@
-# Production (main) override: immutable pinned GHCR images, hardened prod settings, zero dev tools
-# Default memory caps are tuned for a 2 GiB RAM + 2 GB swap host (e.g. AWS EC2 t3.small)
-# and can be raised via .env.prod on 4 GB+ hosts.
+# Production (main) override: immutable pinned GHCR images, hardened prod settings, zero dev tools.
+# Memory budget tuned for AWS EC2 t3.small (2 GiB RAM + 2 GB swap, ENABLE_OBSERVABILITY=false):
+#   postgres(384) + redis(96) + redis_cache(96) + backend(512) + celery_worker(256)
+#   + celery_beat(192) + mobile_ws(128) + webhook_mock(96) + nginx(96) = 1,856 MB <= 1,920 MB.
+#   postgres_backup is a one-shot job triggered at 03:00 UTC via host systemd timer (0 MB idle).
 services:
   postgres:
     env_file: !override
@@ -17,15 +19,44 @@ services:
         max-size: "20m"
         max-file: "5"
 
+  # Dedicated Redis #1: Celery broker + Pub/Sub (noeviction + AOF persistence + password auth)
   redis:
+    env_file: !override
+      - ${ENV_FILE:-.env.prod.example}
     restart: unless-stopped
-    # noeviction prevents Celery broker task queues from being silently dropped under memory pressure
-    command: redis-server --appendonly yes --maxmemory ${REDIS_MAXMEMORY:-96mb} --maxmemory-policy noeviction
+    command: >
+      sh -c 'exec redis-server --appendonly yes --maxmemory "$${REDIS_MAXMEMORY:-64mb}" --maxmemory-policy noeviction --requirepass "$${REDIS_PASSWORD:?REDIS_PASSWORD is required}"'
+    volumes:
+      - redis_data:/data
+    healthcheck:
+      test: ["CMD-SHELL", "REDISCLI_AUTH=\"$$REDIS_PASSWORD\" redis-cli ping | grep -q PONG"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
     deploy:
       resources:
         limits:
-          cpus: "0.5"
-          memory: ${REDIS_MEM_LIMIT:-128M}
+          cpus: "0.4"
+          memory: ${REDIS_MEM_LIMIT:-96M}
+
+  # Dedicated Redis #2: Django cache + DRF throttles + seat holds + PDF cache (allkeys-lru + password auth)
+  redis_cache:
+    image: redis:7-alpine
+    env_file:
+      - ${ENV_FILE:-.env.prod.example}
+    restart: unless-stopped
+    command: >
+      sh -c 'exec redis-server --save "" --appendonly no --maxmemory "$${REDIS_CACHE_MAXMEMORY:-64mb}" --maxmemory-policy allkeys-lru --requirepass "$${REDIS_PASSWORD:?REDIS_PASSWORD is required}"'
+    healthcheck:
+      test: ["CMD-SHELL", "REDISCLI_AUTH=\"$$REDIS_PASSWORD\" redis-cli ping | grep -q PONG"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+    deploy:
+      resources:
+        limits:
+          cpus: "0.3"
+          memory: ${REDIS_CACHE_MEM_LIMIT:-96M}
 
   mailpit:
     profiles: ["disabled"]
@@ -38,6 +69,20 @@ services:
       APP_ENV: prod
       DJANGO_SETTINGS_MODULE: config.settings.prod
       GUNICORN_WORKERS: ${GUNICORN_WORKERS:-2}
+      GUNICORN_THREADS: ${GUNICORN_THREADS:-4}
+      PROMETHEUS_MULTIPROC_DIR: /tmp/prometheus_multiproc
+    command: >
+      sh -c "rm -f /tmp/prometheus_multiproc/*.db &&
+      exec gunicorn config.wsgi:application --config config/gunicorn_conf.py --bind 0.0.0.0:8000 --worker-class gthread --workers $${GUNICORN_WORKERS:-2} --threads $${GUNICORN_THREADS:-4} --timeout 60 --graceful-timeout 30 --max-requests 1000 --max-requests-jitter 100"
+    volumes:
+      - prometheus_multiproc:/tmp/prometheus_multiproc
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+      redis_cache:
+        condition: service_healthy
     healthcheck:
       test: ["CMD", "curl", "-fsS", "-H", "X-Forwarded-Proto: https", "-H", "Host: ${DOMAIN_NAME:-localhost}", "http://127.0.0.1:8000/api/v1/health/ready/"]
       interval: 10s
@@ -62,7 +107,17 @@ services:
     environment:
       APP_ENV: prod
       DJANGO_SETTINGS_MODULE: config.settings.prod
-    command: celery -A config worker --loglevel=warning --concurrency=${CELERY_CONCURRENCY:-1}
+      PROMETHEUS_MULTIPROC_DIR: /tmp/prometheus_multiproc
+    command: celery -A config worker --loglevel=warning --concurrency=${CELERY_CONCURRENCY:-2} --prefetch-multiplier=1
+    volumes:
+      - prometheus_multiproc:/tmp/prometheus_multiproc
+    depends_on:
+      backend:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+      redis_cache:
+        condition: service_healthy
     restart: unless-stopped
     deploy:
       resources:
@@ -77,12 +132,21 @@ services:
 
   celery_beat:
     image: ghcr.io/${GHCR_REPO:-vdchen/djangoair-erp-system}/backend:${IMAGE_TAG:-latest}
-    env_file:
+    env_file: !override
       - ${ENV_FILE:-.env.prod.example}
     environment:
       APP_ENV: prod
       DJANGO_SETTINGS_MODULE: config.settings.prod
-    command: celery -A config beat --loglevel=warning --schedule=/tmp/celerybeat-schedule
+    command: celery -A config beat --loglevel=warning --schedule=/var/lib/celerybeat/celerybeat-schedule
+    volumes:
+      - celery_beat_data:/var/lib/celerybeat
+    depends_on:
+      backend:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+      redis_cache:
+        condition: service_healthy
     restart: unless-stopped
     deploy:
       resources:
@@ -95,6 +159,7 @@ services:
         max-size: "10m"
         max-file: "3"
 
+  # One-shot scheduled backup runner invoked daily at 03:00 UTC by host systemd timer / cron (0 MB idle RAM)
   postgres_backup:
     image: postgres:16-alpine
     profiles: ["backups"]
@@ -107,11 +172,11 @@ services:
     volumes:
       - ./scripts/backup_postgres.sh:/usr/local/bin/backup_postgres.sh:ro
       - ${BACKUP_HOST_DIR:-./backups/postgres}:/backups
-    entrypoint: ["sh", "-c", "while true; do /usr/local/bin/backup_postgres.sh; sleep 86400; done"]
+    entrypoint: ["/usr/local/bin/backup_postgres.sh"]
     depends_on:
       postgres:
         condition: service_healthy
-    restart: unless-stopped
+    restart: "no"
     deploy:
       resources:
         limits:
@@ -122,23 +187,27 @@ services:
     image: ghcr.io/${GHCR_REPO:-vdchen/djangoair-erp-system}/mobile_ws:${IMAGE_TAG:-latest}
     env_file: !override
       - ${ENV_FILE:-.env.prod.example}
+    environment:
+      APP_ENV: prod
     restart: unless-stopped
     deploy:
       resources:
         limits:
           cpus: "0.5"
-          memory: ${MOBILE_WS_MEM_LIMIT:-160M}
+          memory: ${MOBILE_WS_MEM_LIMIT:-128M}
 
   webhook_mock:
     image: ghcr.io/${GHCR_REPO:-vdchen/djangoair-erp-system}/webhook_mock:${IMAGE_TAG:-latest}
     env_file: !override
       - ${ENV_FILE:-.env.prod.example}
+    environment:
+      APP_ENV: prod
     restart: unless-stopped
     deploy:
       resources:
         limits:
           cpus: "0.25"
-          memory: ${WEBHOOK_MOCK_MEM_LIMIT:-128M}
+          memory: ${WEBHOOK_MOCK_MEM_LIMIT:-96M}
 
   nginx:
     image: ghcr.io/${GHCR_REPO:-vdchen/djangoair-erp-system}/nginx:${IMAGE_TAG:-latest}
@@ -180,3 +249,8 @@ services:
         limits:
           cpus: "0.5"
           memory: ${GRAFANA_MEM_LIMIT:-256M}
+
+volumes:
+  redis_data:
+  celery_beat_data:
+  prometheus_multiproc:

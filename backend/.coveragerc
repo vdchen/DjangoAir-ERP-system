@@ -1,0 +1,17 @@
+[run]
+source = apps,config,scripts
+omit =
+    */migrations/*
+    */tests/*
+    */__pycache__/*
+    manage.py
+    config/asgi.py
+    config/wsgi.py
+
+[report]
+exclude_lines =
+    pragma: no cover
+    if TYPE_CHECKING:
+    if __name__ == .__main__.:
+show_missing = True
+skip_empty = True

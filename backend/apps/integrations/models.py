@@ -30,6 +30,14 @@ class WebhookDelivery(models.Model):
     subscription = models.ForeignKey(
         WebhookSubscription, on_delete=models.CASCADE, related_name="deliveries"
     )
+    outbox_event = models.ForeignKey(
+        "OutboxEvent",
+        on_delete=models.SET_NULL,
+        null=True,
+        blank=True,
+        related_name="deliveries",
+        db_index=False,
+    )
     event_type = models.CharField(max_length=80)
     payload = models.JSONField()
     response_status = models.IntegerField(null=True, blank=True)
@@ -39,6 +47,9 @@ class WebhookDelivery(models.Model):
 
     class Meta:
         ordering = ["-delivered_at"]
+        indexes = [
+            models.Index(fields=["outbox_event"], name="idx_wh_delivery_outbox"),
+        ]
 
     def __str__(self) -> str:
         return f"{self.event_type} -> {self.subscription.name} (ok={self.success})"
@@ -46,6 +57,7 @@ class WebhookDelivery(models.Model):
 
 class OutboxStatus(models.TextChoices):
     PENDING = "PENDING", "Pending"
+    PROCESSING = "PROCESSING", "Processing"
     PUBLISHED = "PUBLISHED", "Published"
     DEAD_LETTER = "DEAD_LETTER", "Dead Letter"
 
@@ -68,25 +80,47 @@ class OutboxEvent(models.Model):
 
     class Meta:
         ordering = ["-created_at"]
+        indexes = [
+            models.Index(fields=["status", "next_retry_at"], name="idx_outbox_status_retry"),
+        ]
 
     def __str__(self) -> str:
         return f"Outbox<{self.event_type}> [{self.status}] (attempts={self.attempts})"
 
 
+class IdempotencyStatus(models.TextChoices):
+    IN_PROGRESS = "IN_PROGRESS", "In Progress"
+    COMPLETED = "COMPLETED", "Completed"
+
+
 class IdempotencyRecord(models.Model):
-    """Stores idempotent HTTP API responses keyed by client-supplied Idempotency-Key."""
+    """Stores idempotent HTTP API responses keyed by (actor_scope, Idempotency-Key)."""
 
     id = models.UUIDField(primary_key=True, default=uuid.uuid4, editable=False)
-    key = models.CharField(max_length=128, unique=True, db_index=True)
+    actor_scope = models.CharField(max_length=80, default="anon:legacy")
+    key = models.CharField(max_length=128)
+    status = models.CharField(
+        max_length=16, choices=IdempotencyStatus.choices, default=IdempotencyStatus.COMPLETED
+    )
+    locked_until = models.DateTimeField(null=True, blank=True)
     request_method = models.CharField(max_length=10)
     request_path = models.CharField(max_length=255)
     request_hash = models.CharField(max_length=64)
-    response_status = models.PositiveIntegerField()
-    response_body = models.JSONField()
+    response_status = models.PositiveIntegerField(default=0)
+    response_body = models.JSONField(default=dict)
     created_at = models.DateTimeField(default=timezone.now, db_index=True)
 
     class Meta:
         ordering = ["-created_at"]
+        constraints = [
+            models.UniqueConstraint(
+                fields=["actor_scope", "key"],
+                name="uq_idempotency_actor_scope_key",
+            ),
+        ]
 
     def __str__(self) -> str:
-        return f"Idempotency<{self.key}> {self.request_method} {self.request_path} -> {self.response_status}"
+        return (
+            f"Idempotency<{self.actor_scope}:{self.key}> "
+            f"{self.request_method} {self.request_path} [{self.status}] -> {self.response_status}"
+        )

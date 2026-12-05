@@ -1,0 +1,47 @@
+groups:
+  - name: djangoair-slo-alerts
+    rules:
+      - alert: DjangoAirBackendDown
+        expr: up{job="djangoair-backend"} == 0
+        for: 1m
+        labels:
+          severity: critical
+        annotations:
+          summary: "DjangoAir backend scrape target is unreachable"
+          description: "Prometheus failed to scrape djangoair-backend /api/v1/metrics/ for >1 minute."
+
+      - alert: DjangoAirHigh5xxRate
+        expr: |
+          (
+            sum(rate(djangoair_http_requests_total{status=~"5.."}[5m]))
+            /
+            clamp_min(sum(rate(djangoair_http_requests_total[5m])), 0.001)
+          ) > 0.02
+        for: 5m
+        labels:
+          severity: critical
+        annotations:
+          summary: "DjangoAir HTTP 5xx error rate exceeds 2%"
+          description: "HTTP 5xx rate has been above 2% over the last 5 minutes."
+
+      - alert: DjangoAirHighLatencyP95
+        expr: |
+          histogram_quantile(
+            0.95,
+            sum by (le) (rate(djangoair_http_request_duration_seconds_bucket[5m]))
+          ) > 1.5
+        for: 5m
+        labels:
+          severity: warning
+        annotations:
+          summary: "DjangoAir p95 HTTP latency exceeds 1.5s"
+          description: "95th-percentile API request latency has remained above 1.5s for 5 minutes."
+
+      - alert: DjangoAirOutboxDeadLetterSpike
+        expr: increase(djangoair_outbox_events_total{status="DEAD_LETTER"}[15m]) > 0
+        for: 1m
+        labels:
+          severity: warning
+        annotations:
+          summary: "Transactional Outbox events entered DEAD_LETTER"
+          description: "One or more OutboxEvent rows exhausted retry attempts in the last 15 minutes."

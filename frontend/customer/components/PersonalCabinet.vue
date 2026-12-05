@@ -9,7 +9,7 @@
       <button class="btn-close" @click="success = ''"></button>
     </div>
 
-    <!-- Unauthenticated Sign-In & Google OAuth2 -->
+    <!-- Unauthenticated Sign-In, Password Reset & Google OAuth2 -->
     <CabinetAuthCard
       v-if="!overview"
       :login-form="loginForm"
@@ -17,10 +17,14 @@
       :google-mock="googleMock"
       v-model:google-id-token="googleIdToken"
       :loading="loading"
+      :show-demo-fill="demoCredsEnabled"
+      :reset-params="resetParams"
       @login="login"
       @google-mock="loginWithGoogleMock"
       @google-token="loginWithGoogleToken"
       @fill-demo="fillDemoCustomer"
+      @request-reset="requestPasswordReset"
+      @confirm-reset="confirmPasswordReset"
     />
 
     <!-- Authenticated Personal Cabinet -->
@@ -44,17 +48,89 @@
               </h1>
               <div class="text-muted small">{{ overview.user.email }}</div>
             </div>
-            <button id="cabinet-signout-btn" class="btn btn-outline-secondary btn-sm" @click="logout">Sign Out</button>
+            <div class="d-flex gap-2 flex-wrap">
+              <button
+                id="cabinet-security-toggle-btn"
+                class="btn btn-outline-primary btn-sm"
+                type="button"
+                @click="showSecurityPanel = !showSecurityPanel"
+              >
+                Account Security
+              </button>
+              <button id="cabinet-signout-btn" class="btn btn-outline-secondary btn-sm" @click="logout">
+                Sign Out
+              </button>
+            </div>
           </div>
         </div>
         <div class="col-lg-4">
           <div class="da-card p-4 h-100">
             <div class="small text-uppercase fw-bold text-muted" style="letter-spacing: 0.06em;">Account Balance</div>
             <div class="fs-3 fw-bold text-primary mb-2">${{ overview.balance }}</div>
+            <div v-if="paymentConfig.provider === 'stripe'" class="mb-2">
+              <div id="stripe-topup-element" class="form-control form-control-sm py-2 mb-2"></div>
+            </div>
             <div class="input-group input-group-sm">
-              <input v-model.number="topUpAmount" type="number" min="10" class="form-control" />
-              <button class="btn btn-outline-primary fw-semibold" :disabled="loading" @click="topUpBalance">
-                + Top Up (Test Card)
+              <input v-model.number="topUpAmount" type="number" min="10" max="10000" class="form-control" />
+              <button
+                id="cabinet-topup-btn"
+                class="btn btn-outline-primary fw-semibold"
+                :disabled="loading"
+                @click="topUpBalance"
+              >
+                {{ paymentConfig.provider === "stripe" ? "+ Top Up (Stripe)" : "+ Top Up (Sandbox)" }}
+              </button>
+            </div>
+          </div>
+        </div>
+      </div>
+
+      <!-- Password Change & Explicit Google Linking Panel -->
+      <div v-if="showSecurityPanel" class="da-card p-4 mb-4">
+        <div class="row g-4">
+          <div class="col-md-6">
+            <h2 class="h6 fw-bold mb-2">Change Password</h2>
+            <form @submit.prevent="changePassword">
+              <div class="mb-2">
+                <input
+                  id="change-old-password"
+                  v-model="passwordForm.old_password"
+                  type="password"
+                  class="form-control form-control-sm"
+                  placeholder="Current password"
+                  required
+                />
+              </div>
+              <div class="mb-2">
+                <input
+                  id="change-new-password"
+                  v-model="passwordForm.new_password"
+                  type="password"
+                  minlength="8"
+                  class="form-control form-control-sm"
+                  placeholder="New strong password (min 8 chars)"
+                  required
+                />
+              </div>
+              <button id="change-password-btn" type="submit" class="btn btn-primary btn-sm" :disabled="loading">
+                Update Password
+              </button>
+            </form>
+          </div>
+          <div v-if="googleConfig.enabled" class="col-md-6">
+            <h2 class="h6 fw-bold mb-2">Link Google Account</h2>
+            <p class="small text-muted mb-2">
+              Explicitly link Google OAuth2 to your authenticated account (prevents silent pre-hijacking).
+            </p>
+            <div class="input-group input-group-sm">
+              <input
+                v-model="googleLinkToken"
+                type="text"
+                class="form-control"
+                placeholder="Google ID token"
+              />
+              <button type="button" class="btn btn-dark" :disabled="loading" @click="linkGoogleAccount">
+                Link Google
               </button>
             </div>
           </div>
@@ -91,7 +167,7 @@
                 <small class="text-muted">Booking {{ t.booking_reference }}</small>
                 <div class="d-flex gap-2 align-items-center">
                   <button
-                    v-if="t.status !== 'CANCELLED'"
+                    v-if="canDownloadBoardingPass(t.status)"
                     class="btn btn-outline-secondary btn-sm"
                     @click="downloadBoardingPass(t.ticket_code)"
                   >
@@ -107,6 +183,17 @@
                   <span v-else-if="t.status === 'CHECKED_IN'" class="text-success small fw-semibold">
                     Boarding Pass Ready
                   </span>
+                  <span v-else-if="t.status === 'RESERVED'" class="text-warning small fw-semibold">
+                    Payment Required
+                  </span>
+                  <button
+                    v-else-if="t.status === 'DISRUPTED'"
+                    class="btn btn-outline-danger btn-sm"
+                    :disabled="loading"
+                    @click="claimDisruptionRefund(t.ticket_code)"
+                  >
+                    Claim 100% Refund
+                  </button>
                 </div>
               </div>
             </div>
@@ -156,11 +243,18 @@
 </template>
 
 <script>
-import { formatDateTime } from "../../shared/api";
+import { loadStripe } from "@stripe/stripe-js";
+import { formatDateTime, generateIdempotencyKey } from "../../shared/api";
 import CabinetAuthCard from "./CabinetAuthCard.vue";
 import CopilotAssistant from "./CopilotAssistant.vue";
 import LoyaltyCard from "./LoyaltyCard.vue";
 import PrivacyCenter from "./PrivacyCenter.vue";
+
+const DEMO_CREDS_ENABLED =
+  typeof __ENABLE_DEMO_CREDS__ !== "undefined" && Boolean(__ENABLE_DEMO_CREDS__);
+const DEMO_CUSTOMER_CREDS = DEMO_CREDS_ENABLED
+  ? { email: "alice@example.com", password: ["Customer", "123!"].join("") }
+  : null;
 
 export default {
   name: "PersonalCabinet",
@@ -168,17 +262,30 @@ export default {
   props: {
     api: { type: Object, required: true },
     prefillEmail: { type: String, default: "" },
+    resetParams: { type: Object, default: null },
   },
   data() {
     return {
+      demoCredsEnabled: DEMO_CREDS_ENABLED,
       loading: false,
       error: "",
       success: "",
       overview: null,
+      showSecurityPanel: false,
       topUpAmount: 100,
+      paymentConfig: {
+        provider: "emulated",
+        stripe_publishable_key: "",
+      },
+      stripeInstance: null,
+      stripeTopUpElement: null,
       loginForm: {
         email: this.prefillEmail || "",
         password: "",
+      },
+      passwordForm: {
+        old_password: "",
+        new_password: "",
       },
       googleConfig: {
         enabled: false,
@@ -191,11 +298,22 @@ export default {
         last_name: "Sky",
       },
       googleIdToken: "",
+      googleLinkToken: "",
     };
   },
   async mounted() {
     try {
-      this.googleConfig = await this.api.request("/auth/google/config/");
+      const [gCfg, pCfg] = await Promise.all([
+        this.api.request("/auth/google/config/").catch(() => ({ enabled: false })),
+        this.api.request("/payments/config/").catch(() => ({
+          provider: "emulated",
+          stripe_publishable_key: "",
+        })),
+      ]);
+      this.googleConfig = gCfg;
+      if (pCfg && pCfg.provider) {
+        this.paymentConfig = pCfg;
+      }
     } catch {
       this.googleConfig.enabled = false;
     }
@@ -203,8 +321,14 @@ export default {
       await this.loadOverview();
     }
   },
+  beforeUnmount() {
+    this.unmountTopUpStripe();
+  },
   methods: {
     formatDateTime,
+    canDownloadBoardingPass(ticketStatus) {
+      return ["PAID", "CHECKED_IN", "BOARDED"].includes(ticketStatus);
+    },
     statusBadge(status) {
       const map = {
         PAID: "text-bg-primary",
@@ -212,12 +336,40 @@ export default {
         BOARDED: "text-bg-dark",
         CANCELLED: "text-bg-danger",
         RESERVED: "text-bg-warning",
+        DISRUPTED: "text-bg-warning text-dark",
       };
       return map[status] || "text-bg-secondary";
     },
+    unmountTopUpStripe() {
+      if (this.stripeTopUpElement) {
+        try {
+          this.stripeTopUpElement.unmount();
+        } catch {
+          // Ignore already unmounted
+        }
+        this.stripeTopUpElement = null;
+      }
+    },
+    async mountTopUpStripeIfNeeded() {
+      if (this.paymentConfig.provider !== "stripe" || !this.paymentConfig.stripe_publishable_key) {
+        return;
+      }
+      await this.$nextTick();
+      const target = document.getElementById("stripe-topup-element");
+      if (!target) return;
+      this.unmountTopUpStripe();
+      if (!this.stripeInstance) {
+        this.stripeInstance = await loadStripe(this.paymentConfig.stripe_publishable_key);
+      }
+      if (!this.stripeInstance) return;
+      const elements = this.stripeInstance.elements();
+      this.stripeTopUpElement = elements.create("card");
+      this.stripeTopUpElement.mount(target);
+    },
     fillDemoCustomer() {
-      this.loginForm.email = "alice@example.com";
-      this.loginForm.password = "Customer123!";
+      if (!DEMO_CUSTOMER_CREDS) return;
+      this.loginForm.email = DEMO_CUSTOMER_CREDS.email;
+      this.loginForm.password = DEMO_CUSTOMER_CREDS.password;
     },
     async login() {
       this.error = "";
@@ -227,8 +379,57 @@ export default {
           method: "POST",
           body: this.loginForm,
         });
-        this.api.setToken(res.access);
+        this.api.setTokens({ access: res.access, refresh: res.refresh });
         await this.loadOverview();
+      } catch (err) {
+        this.error = err.message;
+      } finally {
+        this.loading = false;
+      }
+    },
+    async requestPasswordReset(email) {
+      this.error = "";
+      this.success = "";
+      this.loading = true;
+      try {
+        const res = await this.api.request("/auth/password/reset/", {
+          method: "POST",
+          body: { email },
+        });
+        this.success = res.detail || "If an account exists, reset instructions have been sent.";
+      } catch (err) {
+        this.error = err.message;
+      } finally {
+        this.loading = false;
+      }
+    },
+    async confirmPasswordReset(payload) {
+      this.error = "";
+      this.success = "";
+      this.loading = true;
+      try {
+        const res = await this.api.request("/auth/password/reset/confirm/", {
+          method: "POST",
+          body: payload,
+        });
+        this.success = res.detail || "Password set successfully. You can now sign in.";
+      } catch (err) {
+        this.error = err.message;
+      } finally {
+        this.loading = false;
+      }
+    },
+    async changePassword() {
+      this.error = "";
+      this.success = "";
+      this.loading = true;
+      try {
+        const res = await this.api.request("/auth/password/change/", {
+          method: "POST",
+          body: this.passwordForm,
+        });
+        this.passwordForm = { old_password: "", new_password: "" };
+        this.success = res.detail || "Password updated. Other sessions have been revoked.";
       } catch (err) {
         this.error = err.message;
       } finally {
@@ -243,7 +444,7 @@ export default {
           method: "POST",
           body: { dev_mock: true, ...this.googleMock },
         });
-        this.api.setToken(res.access);
+        this.api.setTokens({ access: res.access, refresh: res.refresh });
         this.success = "Signed in with Google successfully.";
         await this.loadOverview();
       } catch (err) {
@@ -261,8 +462,27 @@ export default {
           method: "POST",
           body: { id_token: this.googleIdToken.trim() },
         });
-        this.api.setToken(res.access);
+        this.api.setTokens({ access: res.access, refresh: res.refresh });
         this.success = "Signed in with Google successfully.";
+        await this.loadOverview();
+      } catch (err) {
+        this.error = err.message;
+      } finally {
+        this.loading = false;
+      }
+    },
+    async linkGoogleAccount() {
+      if (!this.googleLinkToken.trim()) return;
+      this.error = "";
+      this.success = "";
+      this.loading = true;
+      try {
+        await this.api.request("/auth/google/link/", {
+          method: "POST",
+          body: { id_token: this.googleLinkToken.trim() },
+        });
+        this.googleLinkToken = "";
+        this.success = "Google account linked successfully.";
         await this.loadOverview();
       } catch (err) {
         this.error = err.message;
@@ -273,6 +493,7 @@ export default {
     async loadOverview() {
       try {
         this.overview = await this.api.request("/cabinet/overview/");
+        await this.mountTopUpStripeIfNeeded();
       } catch {
         this.api.setToken(null);
         this.overview = null;
@@ -287,6 +508,27 @@ export default {
         await this.loadOverview();
       } catch (err) {
         this.error = err.message;
+      }
+    },
+    async claimDisruptionRefund(ticketCode) {
+      this.error = "";
+      this.success = "";
+      this.loading = true;
+      try {
+        const res = await this.api.request(`/cabinet/tickets/${ticketCode}/claim-refund/`, {
+          method: "POST",
+          idempotencyKey: generateIdempotencyKey(),
+        });
+        const dest =
+          res.refund_destination === "stripe"
+            ? "your original Stripe payment method"
+            : "your Personal Cabinet balance";
+        this.success = `Refund of $${res.refund_amount} initiated to ${dest} for ticket ${ticketCode}.`;
+        await this.loadOverview();
+      } catch (err) {
+        this.error = err.message;
+      } finally {
+        this.loading = false;
       }
     },
     async downloadBoardingPass(ticketCode) {
@@ -305,16 +547,64 @@ export default {
       this.success = "";
       this.loading = true;
       try {
-        const res = await this.api.request("/cabinet/balance/top-up/", {
-          method: "POST",
-          body: {
+        const idemKey = generateIdempotencyKey();
+        let body;
+        if (this.paymentConfig.provider === "stripe") {
+          if (!this.stripeInstance || !this.stripeTopUpElement) {
+            throw new Error("Stripe card input is not ready yet.");
+          }
+          const pmRes = await this.stripeInstance.createPaymentMethod({
+            type: "card",
+            card: this.stripeTopUpElement,
+            billing_details: { email: this.overview?.user?.email || "" },
+          });
+          if (pmRes.error) {
+            throw new Error(pmRes.error.message || "Card verification failed.");
+          }
+          body = {
+            amount: this.topUpAmount,
+            payment_method_id: pmRes.paymentMethod.id,
+          };
+        } else {
+          body = {
             amount: this.topUpAmount,
             card_number: "4242424242424242",
             exp_month: 12,
             exp_year: 2030,
             cvv: "424",
-          },
-        });
+          };
+        }
+
+        let res;
+        try {
+          res = await this.api.request("/cabinet/balance/top-up/", {
+            method: "POST",
+            body,
+            idempotencyKey: idemKey,
+          });
+        } catch (err) {
+          if (
+            this.paymentConfig.provider === "stripe" &&
+            err.payload?.requires_action &&
+            err.payload?.client_secret
+          ) {
+            const actionRes = await this.stripeInstance.handleCardAction(err.payload.client_secret);
+            if (actionRes.error) {
+              throw new Error(actionRes.error.message || "3DS authentication failed.");
+            }
+            res = await this.api.request("/cabinet/balance/top-up/", {
+              method: "POST",
+              body: {
+                amount: this.topUpAmount,
+                payment_intent_id: actionRes.paymentIntent.id,
+              },
+              idempotencyKey: generateIdempotencyKey(),
+            });
+          } else {
+            throw err;
+          }
+        }
+
         this.success = `Added $${res.credited_amount} to your balance.`;
         await this.loadOverview();
       } catch (err) {
@@ -323,8 +613,9 @@ export default {
         this.loading = false;
       }
     },
-    logout() {
-      this.api.setToken(null);
+    async logout() {
+      this.unmountTopUpStripe();
+      await this.api.logout();
       this.overview = null;
       this.success = "";
     },

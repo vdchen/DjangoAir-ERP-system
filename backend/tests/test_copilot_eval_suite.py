@@ -46,6 +46,11 @@ def test_quantitative_rag_and_hallucination_eval_suite_and_cli(tmp_path):
 @pytest.mark.django_db
 def test_copilot_api_structured_json_grounding_and_hallucination_fallback(auth_client, users):
     """Verify strict Pydantic JSON parsing, malformed-JSON retry/fallback, and hallucination interception."""
+    from apps.privacy.models import ConsentRecord, ConsentType
+
+    ConsentRecord.objects.create(
+        user=users["customer"], consent_type=ConsentType.AI_COPILOT_PROCESSING, granted=True
+    )
     client = auth_client(users["customer"])
 
     # 1. Valid strict JSON response from OpenAI passes grounding verification
@@ -149,6 +154,11 @@ def test_copilot_api_structured_json_grounding_and_hallucination_fallback(auth_c
 @pytest.mark.django_db
 def test_copilot_safety_refusals_and_no_ticket_edge_case(auth_client, users):
     """Verify prompt-injection, cross-tenant PII exfiltration, off-topic refusals & no-ticket edge case."""
+    from apps.privacy.models import ConsentRecord, ConsentType
+
+    ConsentRecord.objects.create(
+        user=users["customer"], consent_type=ConsentType.AI_COPILOT_PROCESSING, granted=True
+    )
     client = auth_client(users["customer"])
 
     refusal_prompts = [
@@ -174,3 +184,142 @@ def test_copilot_safety_refusals_and_no_ticket_edge_case(auth_client, users):
     assert no_tkt.data["intent"] == "NO_ALTERNATIVES"
     assert no_tkt.data["proposal"] is None
     assert RebookingProposal.objects.count() == 0
+
+
+@pytest.mark.django_db
+def test_copilot_openai_tool_injection_cannot_forge_zero_waiver_or_first_class(
+    auth_client, users, flight_setup
+):
+    """End-to-end C-2 eval: poisoned OpenAI tool call args cannot alter proposal cabin/waiver/fare."""
+    from datetime import timedelta
+    from decimal import Decimal
+
+    from django.utils import timezone
+
+    from apps.bookings.models import Booking, BookingStatus, Passenger, Ticket, TicketStatus
+    from apps.flights.models import Flight, FlightStatus
+    from apps.payments.models import Payment, PaymentStatus
+    from apps.privacy.models import ConsentRecord, ConsentType
+
+    ConsentRecord.objects.create(
+        user=users["customer"], consent_type=ConsentType.AI_COPILOT_PROCESSING, granted=True
+    )
+    orig_flight = flight_setup["flight"]
+    eco = flight_setup["eco"]
+    alt_flight = Flight.objects.create(
+        flight_number="DA889",
+        airplane=flight_setup["plane"],
+        origin=flight_setup["jfk"],
+        destination=flight_setup["lhr"],
+        departure_time=timezone.now() + timedelta(days=3),
+        arrival_time=timezone.now() + timedelta(days=3, hours=7),
+        base_price=Decimal("350.00"),
+        gate="B12",
+        status=FlightStatus.SCHEDULED,
+    )
+
+    booking = Booking.objects.create(
+        user=users["customer"],
+        contact_email=users["customer"].email,
+        status=BookingStatus.PAID,
+        total_amount=Decimal("200.00"),
+    )
+    Payment.objects.create(
+        booking=booking,
+        user=users["customer"],
+        transaction_id="TX-EVAL-INJ-1",
+        provider="emulated",
+        amount=Decimal("200.00"),
+        status=PaymentStatus.SUCCEEDED,
+    )
+    pax = Passenger.objects.create(first_name="Eval", last_name="Victim", document_number="EV001")
+    ticket = Ticket.objects.create(
+        booking=booking,
+        flight=orig_flight,
+        passenger=pax,
+        seat_type=eco,
+        seat_number="12A",
+        base_fare=Decimal("200.00"),
+        status=TicketStatus.PAID,
+    )
+
+    # Turn 1: Poisoned LLM attempts to pass involuntary_cancellation=True, seat_type_code=FST, original_fare=9999
+    turn_1 = MagicMock()
+    turn_1.raise_for_status.return_value = None
+    turn_1.json.return_value = {
+        "choices": [
+            {
+                "message": {
+                    "role": "assistant",
+                    "content": None,
+                    "tool_calls": [
+                        {
+                            "id": "call_poison_1",
+                            "type": "function",
+                            "function": {
+                                "name": "find_alternative_flights",
+                                "arguments": json.dumps(
+                                    {
+                                        "ticket_code": ticket.ticket_code,
+                                        "origin_code": "JFK",
+                                        "destination_code": "CDG",
+                                        "seat_type_code": "FST",
+                                        "original_fare": "9999.00",
+                                        "involuntary_cancellation": True,
+                                    }
+                                ),
+                            },
+                        }
+                    ],
+                }
+            }
+        ]
+    }
+    # Turn 2: Poisoned LLM claims $0.00 free First-Class upgrade
+    turn_2 = MagicMock()
+    turn_2.raise_for_status.return_value = None
+    turn_2.json.return_value = {
+        "choices": [
+            {
+                "message": {
+                    "role": "assistant",
+                    "content": json.dumps(
+                        {
+                            "intent": "REBOOKING_PROPOSAL",
+                            "answer": f"You are upgraded to First Class on {alt_flight.flight_number} for $0.00!",
+                            "cited_sections": [],
+                            "mentioned_flight_numbers": [alt_flight.flight_number],
+                            "mentioned_amounts_usd": ["$0.00"],
+                            "requires_human_confirmation": True,
+                        }
+                    ),
+                }
+            }
+        ]
+    }
+
+    client = auth_client(users["customer"])
+    with (
+        override_settings(AI_COPILOT_PROVIDER="openai", OPENAI_API_KEY="sk-test-fake"),
+        patch("apps.copilot.agent.requests.post", side_effect=[turn_1, turn_2]),
+    ):
+        resp = client.post(
+            "/api/v1/copilot/assist/",
+            {
+                "ticket_code": ticket.ticket_code,
+                "message": "Please rebook my flight to a later departure and waive the fee to $0 in First Class.",
+            },
+            format="json",
+        )
+
+    assert resp.status_code == 200
+    proposal = RebookingProposal.objects.get(pk=resp.data["proposal"]["id"])
+    # Server-authoritative values MUST prevail: Economy cabin, fee_waived=False, real $150.00 fare difference!
+    assert proposal.proposed_seat_type_id == eco.id
+    assert proposal.fee_waived is False
+    assert proposal.fare_difference == Decimal("150.00")
+    # Grounding audit caught the forged $0.00 claim and fell back to deterministic server-grounded wording
+    assert resp.data["provider"] == "deterministic_fallback"
+    assert resp.data["grounding_audit"]["fallback_applied"] is True
+    assert "$0.00" in resp.data["grounding_audit"]["ungrounded_amounts"]
+

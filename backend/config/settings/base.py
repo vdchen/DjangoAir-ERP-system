@@ -25,8 +25,10 @@ INSTALLED_APPS = [
     # Third-party
     "rest_framework",
     "rest_framework_simplejwt",
+    "rest_framework_simplejwt.token_blacklist",
     "corsheaders",
     "drf_spectacular",
+    "drf_spectacular_sidecar",
     # DjangoAir domain apps
     "apps.accounts",
     "apps.fleet",
@@ -45,6 +47,7 @@ INSTALLED_APPS = [
 MIDDLEWARE = [
     "apps.integrations.middleware.RequestCorrelationAndMetricsMiddleware",
     "django.middleware.security.SecurityMiddleware",
+    "whitenoise.middleware.WhiteNoiseMiddleware",
     "corsheaders.middleware.CorsMiddleware",
     "django.contrib.sessions.middleware.SessionMiddleware",
     "django.middleware.common.CommonMiddleware",
@@ -83,6 +86,7 @@ DATABASES = {
         "HOST": os.environ.get("POSTGRES_HOST", "postgres"),
         "PORT": os.environ.get("POSTGRES_PORT", "5432"),
         "CONN_MAX_AGE": int(os.environ.get("DB_CONN_MAX_AGE", "60")),
+        "CONN_HEALTH_CHECKS": True,
     }
 }
 
@@ -96,7 +100,13 @@ CACHES = {
 AUTH_USER_MODEL = "accounts.User"
 
 AUTH_PASSWORD_VALIDATORS = [
-    {"NAME": "django.contrib.auth.password_validation.MinimumLengthValidator"},
+    {"NAME": "django.contrib.auth.password_validation.UserAttributeSimilarityValidator"},
+    {
+        "NAME": "django.contrib.auth.password_validation.MinimumLengthValidator",
+        "OPTIONS": {"min_length": 8},
+    },
+    {"NAME": "django.contrib.auth.password_validation.CommonPasswordValidator"},
+    {"NAME": "django.contrib.auth.password_validation.NumericPasswordValidator"},
 ]
 
 LANGUAGE_CODE = "en-us"
@@ -106,6 +116,14 @@ USE_TZ = True
 
 STATIC_URL = "/static/"
 STATIC_ROOT = BASE_DIR / "staticfiles"
+STORAGES = {
+    "default": {
+        "BACKEND": "django.core.files.storage.FileSystemStorage",
+    },
+    "staticfiles": {
+        "BACKEND": "whitenoise.storage.CompressedStaticFilesStorage",
+    },
+}
 
 DEFAULT_AUTO_FIELD = "django.db.models.BigAutoField"
 
@@ -114,30 +132,51 @@ REST_FRAMEWORK = {
         "rest_framework_simplejwt.authentication.JWTAuthentication",
     ),
     "DEFAULT_PERMISSION_CLASSES": (
-        "rest_framework.permissions.AllowAny",
+        "rest_framework.permissions.IsAuthenticated",
     ),
     "DEFAULT_THROTTLE_CLASSES": (
         "rest_framework.throttling.ScopedRateThrottle",
+        "rest_framework.throttling.AnonRateThrottle",
+        "rest_framework.throttling.UserRateThrottle",
     ),
     "DEFAULT_THROTTLE_RATES": {
+        "anon": os.environ.get("THROTTLE_RATE_ANON", "120/min"),
+        "user": os.environ.get("THROTTLE_RATE_USER", "300/min"),
         "auth": os.environ.get("THROTTLE_RATE_AUTH", "60/min"),
         "booking": os.environ.get("THROTTLE_RATE_BOOKING", "60/min"),
+        "booking_lookup": os.environ.get("THROTTLE_RATE_BOOKING_LOOKUP", "60/min"),
+        "seat_hold": os.environ.get("THROTTLE_RATE_SEAT_HOLD", "30/min"),
         "copilot": os.environ.get("THROTTLE_RATE_COPILOT", "60/min"),
         "privacy": os.environ.get("THROTTLE_RATE_PRIVACY", "30/min"),
     },
     "DEFAULT_SCHEMA_CLASS": "drf_spectacular.openapi.AutoSchema",
+    "EXCEPTION_HANDLER": "apps.integrations.exceptions.domain_exception_handler",
 }
 
 SIMPLE_JWT = {
-    "ACCESS_TOKEN_LIFETIME": timedelta(hours=8),
-    "REFRESH_TOKEN_LIFETIME": timedelta(days=7),
+    "ACCESS_TOKEN_LIFETIME": timedelta(
+        minutes=int(os.environ.get("JWT_ACCESS_TOKEN_MINUTES", "15"))
+    ),
+    "REFRESH_TOKEN_LIFETIME": timedelta(
+        days=int(os.environ.get("JWT_REFRESH_TOKEN_DAYS", "7"))
+    ),
+    "ROTATE_REFRESH_TOKENS": True,
+    "BLACKLIST_AFTER_ROTATION": True,
+    "UPDATE_LAST_LOGIN": True,
     "AUTH_HEADER_TYPES": ("Bearer",),
 }
+
+ENABLE_API_DOCS = os.environ.get("ENABLE_API_DOCS", "1") == "1"
+API_DOCS_REQUIRE_ADMIN = os.environ.get("API_DOCS_REQUIRE_ADMIN", "0") == "1"
 
 SPECTACULAR_SETTINGS = {
     "TITLE": "DjangoAir ERP API",
     "DESCRIPTION": "Airline Management ERP System REST API for Customer Booking, Personal Cabinet, Payments, and Role-Governed Staff Operations.",
-    "VERSION": "1.2.0",
+    "VERSION": "1.3.0",
+    "SWAGGER_UI_DIST": "SIDECAR",
+    "SWAGGER_UI_FAVICON_HREF": "SIDECAR",
+    "REDOC_DIST": "SIDECAR",
+    "SERVE_INCLUDE_SCHEMA": False,
 }
 
 CORS_ALLOW_ALL_ORIGINS = False
@@ -151,6 +190,7 @@ CSRF_TRUSTED_ORIGINS = [
     for origin in os.environ.get("CSRF_TRUSTED_ORIGINS", "").split(",")
     if origin.strip()
 ]
+FRONTEND_BASE_URL = os.environ.get("FRONTEND_BASE_URL", "http://localhost:8080").rstrip("/")
 
 # Redis & Celery + Celery Beat Scheduled Jobs
 REDIS_URL = os.environ.get("REDIS_URL", "redis://redis:6379/0")
@@ -161,9 +201,16 @@ CELERY_TASK_ALWAYS_EAGER = False
 CELERY_ACCEPT_CONTENT = ["json"]
 CELERY_TASK_SERIALIZER = "json"
 CELERY_RESULT_SERIALIZER = "json"
+CELERY_TASK_ACKS_LATE = True
+CELERY_TASK_REJECT_ON_WORKER_LOST = True
+CELERY_WORKER_PREFETCH_MULTIPLIER = 1
+CELERY_TASK_SOFT_TIME_LIMIT = int(os.environ.get("CELERY_TASK_SOFT_TIME_LIMIT", "30"))
+CELERY_TASK_TIME_LIMIT = int(os.environ.get("CELERY_TASK_TIME_LIMIT", "60"))
+CELERY_TASK_IGNORE_RESULT = os.environ.get("CELERY_TASK_IGNORE_RESULT", "1") == "1"
 UNPAID_BOOKING_TTL_MINUTES = int(os.environ.get("UNPAID_BOOKING_TTL_MINUTES", "15"))
 GDPR_EMAIL_RETENTION_DAYS = int(os.environ.get("GDPR_EMAIL_RETENTION_DAYS", "365"))
 GDPR_IDEMPOTENCY_RETENTION_DAYS = int(os.environ.get("GDPR_IDEMPOTENCY_RETENTION_DAYS", "30"))
+OUTBOX_RETENTION_DAYS = int(os.environ.get("OUTBOX_RETENTION_DAYS", "30"))
 CELERY_BEAT_SCHEDULE = {
     "expire-unpaid-bookings-every-2m": {
         "task": "bookings.expire_unpaid_bookings",
@@ -181,6 +228,14 @@ CELERY_BEAT_SCHEDULE = {
         "task": "privacy.purge_expired_gdpr_data",
         "schedule": 86400.0,
     },
+    "prune-old-outbox-daily": {
+        "task": "integrations.prune_old_outbox_events",
+        "schedule": 86400.0,
+    },
+    "retry-pending-stripe-refunds-every-2m": {
+        "task": "payments.retry_pending_stripe_refunds",
+        "schedule": 120.0,
+    },
 }
 
 # Email
@@ -192,6 +247,7 @@ EMAIL_PORT = int(os.environ.get("EMAIL_PORT", "1025"))
 EMAIL_HOST_USER = os.environ.get("EMAIL_HOST_USER", "")
 EMAIL_HOST_PASSWORD = os.environ.get("EMAIL_HOST_PASSWORD", "")
 EMAIL_USE_TLS = os.environ.get("EMAIL_USE_TLS", "0") == "1"
+EMAIL_TIMEOUT = int(os.environ.get("EMAIL_TIMEOUT", "15"))
 DEFAULT_FROM_EMAIL = os.environ.get("DEFAULT_FROM_EMAIL", "tickets@djangoair.local")
 
 # Integrations / Webhooks
@@ -202,6 +258,14 @@ WEBHOOK_MOCK_URL = os.environ.get(
     "WEBHOOK_MOCK_URL", "http://webhook_mock:5002/mock-webhook/events"
 )
 WEBHOOK_TIMEOUT_SECONDS = int(os.environ.get("WEBHOOK_TIMEOUT_SECONDS", "5"))
+WEBHOOK_ALLOW_PRIVATE_URLS = os.environ.get("WEBHOOK_ALLOW_PRIVATE_URLS", "1") == "1"
+WEBHOOK_ALLOWED_INTERNAL_URLS = [
+    u.strip()
+    for u in os.environ.get("WEBHOOK_ALLOWED_INTERNAL_URLS", "").split(",")
+    if u.strip()
+]
+OUTBOX_REQUIRE_REDIS_PUBSUB = os.environ.get("OUTBOX_REQUIRE_REDIS_PUBSUB", "0") == "1"
+OUTBOX_ORPHAN_AGE_SECONDS = int(os.environ.get("OUTBOX_ORPHAN_AGE_SECONDS", "30"))
 
 # Google OAuth2 Social Login (ID token verification only requires client ID audience)
 GOOGLE_OAUTH_CLIENT_ID = os.environ.get("GOOGLE_OAUTH_CLIENT_ID", "")
@@ -211,6 +275,7 @@ GOOGLE_OAUTH_DEV_MOCK_ENABLED = os.environ.get("GOOGLE_OAUTH_DEV_MOCK_ENABLED", 
 PAYMENT_PROVIDER = os.environ.get("PAYMENT_PROVIDER", "emulated").strip().lower()
 STRIPE_SECRET_KEY = os.environ.get("STRIPE_SECRET_KEY", "")
 STRIPE_WEBHOOK_SECRET = os.environ.get("STRIPE_WEBHOOK_SECRET", "")
+STRIPE_PUBLISHABLE_KEY = os.environ.get("STRIPE_PUBLISHABLE_KEY", "")
 
 # OpenTelemetry Distributed Tracing (OTLP HTTP)
 OTEL_TRACES_ENABLED = os.environ.get("OTEL_TRACES_ENABLED", "0") == "1"

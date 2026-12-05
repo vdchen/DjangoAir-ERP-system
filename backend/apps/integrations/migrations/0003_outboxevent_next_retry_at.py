@@ -7,6 +7,7 @@ class Migration(migrations.Migration):
     ]
 
     operations = [
+        # safe-migration: pre-v1.3 baseline migration already applied in v1.2.0
         migrations.AddField(
             model_name="outboxevent",
             name="next_retry_at",

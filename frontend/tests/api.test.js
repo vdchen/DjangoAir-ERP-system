@@ -5,6 +5,7 @@ import {
   defaultOffsetDate,
   defaultTomorrowDate,
   formatDateTime,
+  generateIdempotencyKey,
 } from "../shared/api";
 
 describe("DjangoAir shared API client & utilities", () => {
@@ -13,7 +14,7 @@ describe("DjangoAir shared API client & utilities", () => {
     vi.restoreAllMocks();
   });
 
-  it("isolates tokens per SPA storage key and sends Authorization Bearer header", async () => {
+  it("isolates tokens per SPA storage key and sends Authorization Bearer + Idempotency-Key headers", async () => {
     const customerApi = createApiClient("customer_token");
     const staffApi = createApiClient("staff_token");
 
@@ -29,7 +30,10 @@ describe("DjangoAir shared API client & utilities", () => {
       json: async () => ({ status: "ok" }),
     });
 
-    const data = await customerApi.request("/health/live/");
+    const idemKey = generateIdempotencyKey();
+    expect(idemKey.length).toBeGreaterThanOrEqual(16);
+
+    const data = await customerApi.request("/health/live/", { idempotencyKey: idemKey });
     expect(data).toEqual({ status: "ok" });
     expect(fetchMock).toHaveBeenCalledWith(
       "/api/v1/health/live/",
@@ -37,12 +41,57 @@ describe("DjangoAir shared API client & utilities", () => {
         method: "GET",
         headers: expect.objectContaining({
           Authorization: "Bearer cust-jwt-123",
+          "Idempotency-Key": idemKey,
         }),
       })
     );
 
     customerApi.setToken(null);
     expect(customerApi.getToken()).toBeNull();
+  });
+
+  it("rotates access + refresh tokens on 401 and revokes refresh token on logout", async () => {
+    const api = createApiClient("rot_token");
+    api.setTokens({ access: "expired-access", refresh: "old-refresh" });
+
+    const fetchMock = vi
+      .spyOn(globalThis, "fetch")
+      .mockResolvedValueOnce({
+        ok: false,
+        status: 401,
+        json: async () => ({ detail: "Token expired" }),
+      })
+      .mockResolvedValueOnce({
+        ok: true,
+        status: 200,
+        json: async () => ({ access: "fresh-access", refresh: "rotated-refresh" }),
+      })
+      .mockResolvedValueOnce({
+        ok: true,
+        status: 200,
+        json: async () => ({ email: "alice@example.com" }),
+      })
+      .mockResolvedValueOnce({
+        ok: true,
+        status: 205,
+        json: async () => ({}),
+      });
+
+    const me = await api.request("/auth/me/");
+    expect(me.email).toBe("alice@example.com");
+    expect(api.getToken()).toBe("fresh-access");
+    expect(api.getRefreshToken()).toBe("rotated-refresh");
+
+    await api.logout();
+    expect(api.getToken()).toBeNull();
+    expect(api.getRefreshToken()).toBeNull();
+    expect(fetchMock).toHaveBeenLastCalledWith(
+      "/api/v1/auth/logout/",
+      expect.objectContaining({
+        method: "POST",
+        body: JSON.stringify({ refresh: "rotated-refresh" }),
+      })
+    );
   });
 
   it("handles 204 No Content and surfaces structured DRF error details", async () => {

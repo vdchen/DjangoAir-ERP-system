@@ -139,12 +139,19 @@ export default {
         this.error = err.message;
       }
     },
-    async cancelFlight(flight) {
+    async cancelFlight(flight, resolutionMode = "REFUND") {
       this.error = "";
       this.success = "";
       try {
-        const res = await this.api.request(`/staff/flights/${flight.id}/cancel/`, { method: "POST" });
-        this.success = `Flight ${flight.flight_number} cancelled (${res.refunded_bookings} paid booking(s) refunded to balance).`;
+        const res = await this.api.request(`/staff/flights/${flight.id}/cancel/`, {
+          method: "POST",
+          body: { resolution_mode: resolutionMode },
+        });
+        if (res.resolution_mode === "PASSENGER_CHOICE") {
+          this.success = `Flight ${flight.flight_number} cancelled in Passenger Choice mode (${res.disrupted_tickets} ticket(s) marked DISRUPTED).`;
+        } else {
+          this.success = `Flight ${flight.flight_number} cancelled (${res.refunded_bookings} paid booking(s) refunded).`;
+        }
         await this.loadAll();
       } catch (err) {
         this.error = err.message;
