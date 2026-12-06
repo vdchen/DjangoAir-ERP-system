@@ -179,12 +179,23 @@ def cancel_flight_and_refund(
             continue
 
         # Default REFUND mode (or unpaid RESERVED booking in either mode)
+        # SEC-6: Count REBOOKED sibling legs as consumed value so they cannot be double-refunded
+        rebooked_siblings = list(
+            Ticket.objects.filter(
+                booking=booking, disruption_resolution=DisruptionResolution.REBOOKED
+            )
+        )
+        has_rebooked_siblings = len(rebooked_siblings) > 0
+        rebooked_gross = sum((_ticket_gross(t) for t in rebooked_siblings), Decimal("0.00"))
+
         cancelled_gross = sum((_ticket_gross(t) for t in cancelled_leg_tickets), Decimal("0.00"))
         total_active_gross = sum((_ticket_gross(t) for t in non_cancelled_tickets), Decimal("0.00"))
+        denominator_gross = total_active_gross + rebooked_gross
+        full_booking_refundable = all_legs_cancelled and not has_rebooked_siblings
         proportion = (
             Decimal("1.00")
-            if all_legs_cancelled or total_active_gross <= Decimal("0.00")
-            else (cancelled_gross / total_active_gross)
+            if full_booking_refundable or denominator_gross <= Decimal("0.00")
+            else (cancelled_gross / denominator_gross)
         )
 
         refund_amount = Decimal("0.00")
@@ -196,10 +207,10 @@ def cancel_flight_and_refund(
                 base_total = booking.total_amount
                 refund_amount = (
                     base_total.quantize(Decimal("0.01"))
-                    if all_legs_cancelled
+                    if full_booking_refundable
                     else (base_total * proportion).quantize(Decimal("0.01"))
                 )
-            elif all_legs_cancelled:
+            elif full_booking_refundable:
                 refund_amount = remaining_cash
             else:
                 refund_amount = min(
@@ -233,7 +244,7 @@ def cancel_flight_and_refund(
         ).update(status=ProposalStatus.REJECTED)
 
         if all_legs_cancelled:
-            if booking.miles_redeemed > 0:
+            if booking.miles_redeemed > 0 and not has_rebooked_siblings:
                 refund_redeemed_miles_for_booking(booking)
             booking.status = BookingStatus.CANCELLED
             booking.save(update_fields=["status"])

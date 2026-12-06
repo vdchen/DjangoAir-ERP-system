@@ -365,9 +365,22 @@ def charge_booking_payment(
 
         pending_payment: Payment | None = None
         if payment_intent_id:
-            pending_payment = Payment.objects.filter(
-                booking=booking, transaction_id=payment_intent_id
-            ).first()
+            existing_pi = Payment.objects.filter(transaction_id=payment_intent_id).first()
+            if existing_pi is not None:
+                if (
+                    existing_pi.booking_id != booking.id
+                    or existing_pi.purpose != PaymentPurpose.BOOKING
+                ):
+                    raise PaymentProcessingError(
+                        "This PaymentIntent belongs to a different booking or payment.",
+                        status_code=int(HTTPStatus.CONFLICT),
+                    )
+                if existing_pi.status == PaymentStatus.SUCCEEDED:
+                    raise PaymentProcessingError(
+                        "This PaymentIntent has already been applied.",
+                        status_code=int(HTTPStatus.CONFLICT),
+                    )
+                pending_payment = existing_pi
         if pending_payment is None:
             existing_pending = Payment.objects.filter(
                 booking=booking, status=PaymentStatus.PENDING
@@ -407,10 +420,16 @@ def charge_booking_payment(
         idempotency_key=idempotency_key,
         payment_method_id=payment_method_id,
         payment_intent_id=payment_intent_id,
-        metadata={"payment_id": str(pending_payment_id), "booking_reference": normalized_ref},
+        metadata={
+            "payment_id": str(pending_payment_id),
+            "booking_reference": normalized_ref,
+            "purpose": PaymentPurpose.BOOKING,
+        },
     )
 
     # Phase 3: Short atomic transaction in canonical Booking -> Payment lock order
+    late_reconciled_error: tuple[str, Payment] | None = None
+    final_charge_result: PaymentChargeResult | None = None
     with transaction.atomic():
         booking = Booking.objects.select_for_update(of=("self",)).select_related("user").get(
             pk=booking_id
@@ -420,10 +439,18 @@ def charge_booking_payment(
         payment.provider = result.provider
         payment.card_last4 = result.card_last4[:4]
         payment.failure_reason = result.failure_reason[:255]
-        # Avoid transaction_id collision if webhook already recorded the same pi_*
-        if result.transaction_id and not Payment.objects.filter(
-            transaction_id=result.transaction_id
-        ).exclude(pk=payment.pk).exists():
+
+        # SEC-1: Fail closed if result.transaction_id is already owned by another Payment row
+        if result.transaction_id:
+            if (
+                Payment.objects.filter(transaction_id=result.transaction_id)
+                .exclude(pk=payment.pk)
+                .exists()
+            ):
+                raise PaymentProcessingError(
+                    "This PaymentIntent has already been applied to another payment.",
+                    status_code=int(HTTPStatus.CONFLICT),
+                )
             payment.transaction_id = result.transaction_id
 
         if not result.success:
@@ -439,7 +466,7 @@ def charge_booking_payment(
                     ]
                 )
             transaction.on_commit(partial(_inc_payment_metric, result.provider, payment.status))
-            return PaymentChargeResult(
+            final_charge_result = PaymentChargeResult(
                 booking=booking,
                 payment=payment,
                 success=False,
@@ -448,9 +475,8 @@ def charge_booking_payment(
                 requires_action=result.requires_action,
                 client_secret=result.client_secret,
             )
-
-        # Gateway succeeded! Check if booking expired while external payment call was in flight
-        if booking.status == BookingStatus.CANCELLED:
+        elif booking.status == BookingStatus.CANCELLED:
+            # Gateway succeeded after booking expired! Commit refund ledger & on_commit BEFORE raising 409 (SEC-2)
             payment.paid_at = timezone.now()
             if result.provider == "stripe":
                 from .tasks import execute_stripe_refund
@@ -526,39 +552,45 @@ def charge_booking_payment(
                     "provider": result.provider,
                 },
             )
-            raise PaymentProcessingError(
-                detail_msg,
-                status_code=int(HTTPStatus.CONFLICT),
-                payment=payment,
-            )
-
-        if booking.status == BookingStatus.PAID:
+            late_reconciled_error = (detail_msg, payment)
+        elif booking.status == BookingStatus.PAID:
             # Already finalized concurrently (e.g. Stripe webhook arrived first)
-            return PaymentChargeResult(
+            final_charge_result = PaymentChargeResult(
                 booking=booking,
                 payment=payment,
                 password_setup_emailed=False,
             )
+        else:
+            payment.status = PaymentStatus.SUCCEEDED
+            payment.paid_at = timezone.now()
+            payment.failure_reason = ""
+            payment.save(
+                update_fields=[
+                    "transaction_id",
+                    "provider",
+                    "card_last4",
+                    "status",
+                    "paid_at",
+                    "failure_reason",
+                ]
+            )
+            reloaded_booking, setup_emailed = finalize_paid_booking(booking, payment)
+            final_charge_result = PaymentChargeResult(
+                booking=reloaded_booking,
+                payment=payment,
+                password_setup_emailed=setup_emailed,
+            )
 
-        payment.status = PaymentStatus.SUCCEEDED
-        payment.paid_at = timezone.now()
-        payment.failure_reason = ""
-        payment.save(
-            update_fields=[
-                "transaction_id",
-                "provider",
-                "card_last4",
-                "status",
-                "paid_at",
-                "failure_reason",
-            ]
+    if late_reconciled_error is not None:
+        detail_msg, reconciled_payment = late_reconciled_error
+        raise PaymentProcessingError(
+            detail_msg,
+            status_code=int(HTTPStatus.CONFLICT),
+            payment=reconciled_payment,
         )
-        reloaded_booking, setup_emailed = finalize_paid_booking(booking, payment)
-        return PaymentChargeResult(
-            booking=reloaded_booking,
-            payment=payment,
-            password_setup_emailed=setup_emailed,
-        )
+
+    assert final_charge_result is not None
+    return final_charge_result
 
 
 def top_up_customer_balance(
@@ -580,10 +612,26 @@ def top_up_customer_balance(
             "Top-up amount must be between $1.00 and $10,000.00.",
             status_code=int(HTTPStatus.BAD_REQUEST),
         )
+    quantized_amount = amount.quantize(Decimal("0.01"))
+
+    # SEC-3: Pre-validate PaymentIntent ownership, purpose, and amount before touching gateway
+    if payment_intent_id:
+        existing_pi = Payment.objects.filter(transaction_id=payment_intent_id).first()
+        if existing_pi is not None:
+            if existing_pi.purpose != PaymentPurpose.TOP_UP or existing_pi.user_id != user.id:
+                raise PaymentProcessingError(
+                    "This PaymentIntent does not belong to your cabinet top-up.",
+                    status_code=int(HTTPStatus.FORBIDDEN),
+                )
+            if existing_pi.amount != quantized_amount:
+                raise PaymentProcessingError(
+                    "Top-up amount does not match the PaymentIntent amount.",
+                    status_code=int(HTTPStatus.BAD_REQUEST),
+                )
 
     gateway = provider or get_payment_provider()
     result = gateway.charge(
-        amount=amount,
+        amount=quantized_amount,
         card_number=card_number,
         exp_month=exp_month,
         exp_year=exp_year,
@@ -591,6 +639,7 @@ def top_up_customer_balance(
         idempotency_key=idempotency_key,
         payment_method_id=payment_method_id,
         payment_intent_id=payment_intent_id,
+        metadata={"purpose": PaymentPurpose.TOP_UP, "user_id": str(user.id)},
     )
     if not result.success:
         raise PaymentProcessingError(
@@ -604,6 +653,17 @@ def top_up_customer_balance(
         existing = Payment.objects.select_for_update(of=("self",)).filter(
             transaction_id=result.transaction_id
         ).first()
+        if existing is not None:
+            if existing.purpose != PaymentPurpose.TOP_UP or existing.user_id != user.id:
+                raise PaymentProcessingError(
+                    "This PaymentIntent does not belong to your cabinet top-up.",
+                    status_code=int(HTTPStatus.FORBIDDEN),
+                )
+            if existing.amount != quantized_amount:
+                raise PaymentProcessingError(
+                    "Top-up amount does not match the PaymentIntent amount.",
+                    status_code=int(HTTPStatus.BAD_REQUEST),
+                )
         if existing and existing.status == PaymentStatus.SUCCEEDED:
             profile, _ = CustomerProfile.objects.get_or_create(user=user)
             return BalanceTopUpResult(
@@ -626,20 +686,20 @@ def top_up_customer_balance(
                 purpose=PaymentPurpose.TOP_UP,
                 transaction_id=result.transaction_id,
                 provider=result.provider,
-                amount=amount.quantize(Decimal("0.01")),
+                amount=quantized_amount,
                 currency="USD",
                 status=PaymentStatus.SUCCEEDED,
                 card_last4=result.card_last4[:4],
                 paid_at=timezone.now(),
             )
         profile, _ = CustomerProfile.objects.get_or_create(user=user)
-        new_balance = profile.credit(amount)
+        new_balance = profile.credit(quantized_amount)
         transaction.on_commit(partial(_inc_payment_metric, result.provider, "SUCCEEDED"))
 
     return BalanceTopUpResult(
         payment=payment,
         transaction_id=payment.transaction_id,
-        credited_amount=amount,
+        credited_amount=quantized_amount,
         balance=new_balance,
     )
 

@@ -262,6 +262,7 @@ def test_booking_payment_checkin_gate_negative_guards(api_client, auth_client, u
             "/api/v1/payments/charge/",
             {"booking_reference": ref, "payment_method": "CARD", **bad_card},
             format="json",
+            HTTP_X_BOOKING_ACCESS_TOKEN=access_token,
         )
         assert r.status_code == 402
 
@@ -301,6 +302,7 @@ def test_booking_payment_checkin_gate_negative_guards(api_client, auth_client, u
             "cvv": "424",
         },
         format="json",
+        HTTP_X_BOOKING_ACCESS_TOKEN=access_token,
     )
     assert paid.status_code == 200
     assert (
@@ -315,6 +317,7 @@ def test_booking_payment_checkin_gate_negative_guards(api_client, auth_client, u
                 "cvv": "424",
             },
             format="json",
+            HTTP_X_BOOKING_ACCESS_TOKEN=access_token,
         ).status_code
         == 400
     )

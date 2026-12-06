@@ -61,6 +61,7 @@ def test_customer_search_booking_emulated_payment_email_and_cabinet(
     assert booking_resp.data["total_amount"] == "468.00"
     assert booking_resp.data["status"] == BookingStatus.RESERVED
     ref = booking_resp.data["booking_reference"]
+    booking_access_token = booking_resp.data["access_token"]
     ticket_code = booking_resp.data["tickets"][0]["ticket_code"]
 
     # 4. Declined card returns 402 and keeps booking RESERVED
@@ -75,6 +76,7 @@ def test_customer_search_booking_emulated_payment_email_and_cabinet(
             "cvv": "123",
         },
         format="json",
+        HTTP_X_BOOKING_ACCESS_TOKEN=booking_access_token,
     )
     assert declined.status_code == 402
     assert declined.data["payment"]["status"] == PaymentStatus.FAILED
@@ -92,6 +94,7 @@ def test_customer_search_booking_emulated_payment_email_and_cabinet(
                 "cvv": "123",
             },
             format="json",
+            HTTP_X_BOOKING_ACCESS_TOKEN=booking_access_token,
         )
     assert paid.status_code == 200
     assert paid.data["booking"]["status"] == BookingStatus.PAID

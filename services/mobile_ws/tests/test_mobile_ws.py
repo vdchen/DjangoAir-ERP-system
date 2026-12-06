@@ -239,3 +239,85 @@ def test_redis_listener_burst_drain_and_clean_resource_shutdown():
     loop_pubsub.subscribe.assert_called_once()
     loop_pubsub.close.assert_called_once()
     fake_client.close.assert_called_once()
+
+
+def test_sec9_mobile_ws_passenger_staff_redaction_staging_idor_expiry_and_room_cap(monkeypatch):
+    recent_events.clear()
+    monkeypatch.setenv("APP_ENV", "staging")
+    monkeypatch.setenv("DJANGO_SECRET_KEY", TEST_JWT_SECRET)
+
+    # 1. Staging enforces fail-fast config validation and blocks anonymous HTTP events
+    with pytest.raises(RuntimeError, match="FLASK_SECRET_KEY"):
+        validate_runtime_config(
+            {
+                "APP_ENV": "staging",
+                "FLASK_SECRET_KEY": "mobile-ws-dev-secret",
+                "DJANGO_SECRET_KEY": "a" * 40,
+            }
+        )
+    client = app.test_client()
+    assert client.get("/mobile-mock/events").status_code == 401
+    assert client.post("/mobile-mock/events", json={"event": "spoofed"}).status_code == 403
+
+    # 2. Query-string ?token= is ignored in hardened envs (staging/prod)
+    sup_jwt = _make_jwt("SUPERVISOR")
+    qs_ws = socketio.test_client(app, query_string=f"token={sup_jwt}")
+    qs_conn = qs_ws.get_received()
+    assert any(
+        m["name"] == "connected" and m["args"][0]["authenticated"] is False for m in qs_conn
+    )
+    qs_ws.disconnect()
+
+    # 3. Regular CUSTOMER JWT cannot subscribe to arbitrary ticket room (IDOR blocked)
+    cust_jwt = _make_jwt("CUSTOMER")
+    cust_ws = socketio.test_client(app, auth={"token": cust_jwt})
+    cust_ws.get_received()
+    cust_ws.emit("subscribe_ticket", {"ticket_code": "DA-VICTIM-99"})
+    cust_msgs = cust_ws.get_received()
+    assert any(m["name"] == "error" for m in cust_msgs)
+    cust_ws.disconnect()
+
+    # 4. Ticket-scoped JWT can subscribe to its own ticket, and Supervisor can subscribe to any ticket
+    scoped_jwt = jwt.encode(
+        {
+            "user_id": "11111111-1111-1111-1111-111111111111",
+            "role": "CUSTOMER",
+            "ticket_code": "DA-OWN-1",
+            "token_type": "access",
+            "exp": int(time.time()) + 300,
+        },
+        TEST_JWT_SECRET,
+        algorithm="HS256",
+    )
+    scoped_ws = socketio.test_client(app, auth={"token": scoped_jwt})
+    scoped_ws.get_received()
+    scoped_ws.emit("subscribe_ticket", {"ticket_code": "DA-OWN-1"})
+    assert any(m["name"] == "subscribed" for m in scoped_ws.get_received())
+    scoped_ws.disconnect()
+
+    # 5. Supervisor receives "passenger" and "staff" PII keys redacted
+    sup_ws = socketio.test_client(app, auth={"token": sup_jwt})
+    sup_ws.get_received()
+    broadcast_domain_event(
+        {
+            "event": "passenger.checked_in",
+            "data": {
+                "flight_number": "DA900",
+                "ticket_code": "DA-OWN-1",
+                "passenger": "Jane Doe",
+                "staff": "checkin@djangoair.local",
+            },
+        }
+    )
+    sup_events = [m["args"][0] for m in sup_ws.get_received() if m["name"] == "flight_event"]
+    assert len(sup_events) == 1
+    assert sup_events[0]["data"]["passenger"] == "[REDACTED]"
+    assert sup_events[0]["data"]["staff"] == "[REDACTED]"
+
+    # 6. Per-client room subscription cap enforced
+    for i in range(25):
+        sup_ws.emit("subscribe_flight", {"flight_number": f"DA{i:03d}"})
+    cap_msgs = sup_ws.get_received()
+    assert any(m["name"] == "error" and "maximum" in m["args"][0]["detail"].lower() for m in cap_msgs)
+    sup_ws.disconnect()
+

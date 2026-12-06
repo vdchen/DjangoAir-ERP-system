@@ -2,6 +2,7 @@ import json
 import logging
 import os
 import threading
+import time
 from collections.abc import Mapping
 
 ASYNC_MODE = os.environ.get("SOCKETIO_ASYNC_MODE", "gevent")
@@ -25,7 +26,7 @@ _raw_cors = os.environ.get("CORS_ALLOWED_ORIGINS", "").strip()
 CORS_ORIGINS = (
     [o.strip() for o in _raw_cors.split(",") if o.strip()]
     if _raw_cors
-    else ("*" if APP_ENV != "prod" else [])
+    else ("*" if APP_ENV not in ("prod", "staging") else [])
 )
 
 _FORBIDDEN_PREFIXES = ("CHANGE_ME_", "djangoair-insecure")
@@ -43,14 +44,17 @@ _PII_SENSITIVE_KEYS = frozenset(
         "card_number",
         "cvv",
         "secret",
+        "passenger",
         "passenger_name",
         "first_name",
         "last_name",
         "full_name",
+        "staff",
         "staff_email",
     }
 )
 _PUBLIC_FLIGHT_KEYS = frozenset({"flight_number", "status", "gate", "departure_time", "arrival_time"})
+MAX_ROOMS_PER_CLIENT = 20
 
 
 def _is_placeholder(value: str) -> bool:
@@ -62,7 +66,7 @@ def validate_runtime_config(env: Mapping[str, str] | None = None) -> None:
     """Fail fast in production if Flask or Django JWT signing secrets are missing/default."""
     source = env if env is not None else os.environ
     current_env = (source.get("APP_ENV") or APP_ENV).strip().lower()
-    if current_env != "prod":
+    if current_env not in {"prod", "staging"}:
         return
 
     flask_secret = source.get("FLASK_SECRET_KEY", "")
@@ -82,6 +86,7 @@ validate_runtime_config()
 
 app = Flask(__name__, static_url_path="/mobile-mock/static")
 app.config["SECRET_KEY"] = os.environ.get("FLASK_SECRET_KEY", "mobile-ws-dev-secret")
+app.config["MAX_CONTENT_LENGTH"] = 256 * 1024
 _message_queue = REDIS_URL if ASYNC_MODE != "threading" else None
 socketio = SocketIO(
     app,
@@ -95,6 +100,7 @@ recent_events: list[dict] = []
 MAX_EVENTS = 50
 _events_lock = threading.Lock()
 _sid_claims: dict[str, dict] = {}
+_sid_rooms: dict[str, set[str]] = {}
 
 
 def _current_env() -> str:
@@ -262,24 +268,45 @@ def health():
     return jsonify({"status": "ok", "service": "mobile_ws", "cached_events": cached})
 
 
+def _is_hardened_env() -> bool:
+    return _current_env() in ("prod", "staging")
+
+
+def _get_live_sid_claims(sid: str | None) -> dict | None:
+    if not sid:
+        return None
+    claims = _sid_claims.get(sid)
+    if not claims:
+        return None
+    exp = claims.get("exp")
+    try:
+        if exp is None or time.time() >= float(exp):
+            _sid_claims.pop(sid, None)
+            return None
+    except (TypeError, ValueError):
+        _sid_claims.pop(sid, None)
+        return None
+    return claims
+
+
 @app.route("/mobile-mock/events", methods=["GET", "POST"])
 def mock_events():
-    """GET recent sanitized push events (staff-authenticated in prod) or POST a dev test event."""
-    in_prod = _current_env() == "prod"
+    """GET recent sanitized push events (staff-authenticated in prod/staging) or POST a dev test event."""
+    hardened = _is_hardened_env()
 
     if request.method == "POST":
-        if in_prod:
-            return jsonify({"error": "Mock event injection is disabled in production"}), 403
+        if hardened:
+            return jsonify({"error": "Mock event injection is disabled in production/staging"}), 403
         envelope = request.get_json(silent=True) or {}
         broadcast_domain_event(envelope)
         return jsonify({"broadcasted": True, "event": redact_pii(envelope)}), 200
 
-    if in_prod:
+    if hardened:
         claims = verify_access_token(request.headers.get("Authorization"))
         if claims is None:
-            return jsonify({"error": "Authentication required to read production events"}), 401
+            return jsonify({"error": "Authentication required to read events"}), 401
         if not is_staff_claims(claims):
-            return jsonify({"error": "Staff privileges required to read production events"}), 403
+            return jsonify({"error": "Staff privileges required to read events"}), 403
 
     with _events_lock:
         snapshot = list(recent_events)
@@ -292,7 +319,9 @@ def handle_connect(auth=None):
     if isinstance(auth, dict):
         token = auth.get("token")
     if not token:
-        token = request.headers.get("Authorization") or request.args.get("token")
+        token = request.headers.get("Authorization")
+    if not token and not _is_hardened_env():
+        token = request.args.get("token")
 
     claims = verify_access_token(token)
     sid = getattr(request, "sid", None)
@@ -316,15 +345,24 @@ def handle_disconnect():
     sid = getattr(request, "sid", None)
     if sid:
         _sid_claims.pop(sid, None)
+        _sid_rooms.pop(sid, None)
 
 
 @socketio.on("subscribe_flight")
 def handle_subscribe_flight(payload):
     flight_number = (payload or {}).get("flight_number", "").strip()
-    if flight_number:
-        room = f"flight:{flight_number}"
-        join_room(room)
-        emit("subscribed", {"room": room, "flight_number": flight_number})
+    if not flight_number:
+        return
+    room = f"flight:{flight_number}"
+    sid = getattr(request, "sid", None)
+    if sid:
+        rooms = _sid_rooms.setdefault(sid, set())
+        if room not in rooms and len(rooms) >= MAX_ROOMS_PER_CLIENT:
+            emit("error", {"detail": f"Maximum room subscriptions ({MAX_ROOMS_PER_CLIENT}) exceeded."})
+            return
+        rooms.add(room)
+    join_room(room)
+    emit("subscribed", {"room": room, "flight_number": flight_number})
 
 
 @socketio.on("unsubscribe_flight")
@@ -332,6 +370,9 @@ def handle_unsubscribe_flight(payload):
     flight_number = (payload or {}).get("flight_number", "").strip()
     if flight_number:
         room = f"flight:{flight_number}"
+        sid = getattr(request, "sid", None)
+        if sid and sid in _sid_rooms:
+            _sid_rooms[sid].discard(room)
         leave_room(room)
         emit("unsubscribed", {"room": room})
 
@@ -342,11 +383,28 @@ def handle_subscribe_ticket(payload):
     if not ticket_code:
         return
     sid = getattr(request, "sid", None)
-    claims = _sid_claims.get(sid) if sid else None
-    if _current_env() == "prod" and claims is None:
-        emit("error", {"detail": "Authentication required to subscribe to ticket updates in production."})
-        return
+    claims = _get_live_sid_claims(sid)
+    if _is_hardened_env():
+        if claims is None:
+            emit(
+                "error",
+                {"detail": "Valid non-expired authentication required to subscribe to ticket updates."},
+            )
+            return
+        allowed_ticket = str(claims.get("ticket_code", "")).strip().upper()
+        if not is_staff_claims(claims) and allowed_ticket != ticket_code.upper():
+            emit(
+                "error",
+                {"detail": "Not authorized to subscribe to this ticket room."},
+            )
+            return
     room = f"ticket:{ticket_code}"
+    if sid:
+        rooms = _sid_rooms.setdefault(sid, set())
+        if room not in rooms and len(rooms) >= MAX_ROOMS_PER_CLIENT:
+            emit("error", {"detail": f"Maximum room subscriptions ({MAX_ROOMS_PER_CLIENT}) exceeded."})
+            return
+        rooms.add(room)
     join_room(room)
     emit("subscribed", {"room": room, "ticket_code": ticket_code})
 

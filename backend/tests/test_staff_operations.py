@@ -35,6 +35,7 @@ def _create_paid_booking(api_client, flight_setup, customer_email="customer@test
             "cvv": "123",
         },
         format="json",
+        HTTP_X_BOOKING_ACCESS_TOKEN=b_resp.data["access_token"],
     )
     assert p_resp.status_code == 200
     return p_resp.data["booking"]

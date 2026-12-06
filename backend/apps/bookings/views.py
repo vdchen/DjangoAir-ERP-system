@@ -47,6 +47,7 @@ def _ticket_queryset():
         "booking",
         "flight__origin",
         "flight__destination",
+        "flight__airplane",
         "passenger",
         "seat_type",
     ).prefetch_related("ticket_options__option")
@@ -243,18 +244,21 @@ class CabinetBoardingPassPdfView(APIView):
             ticket_code=ticket_code.strip().upper(),
             booking__user=request.user,
         )
-        # M-5: Refuse boarding pass generation for unpaid RESERVED, DISRUPTED, CANCELLED, or refunded tickets
+        from apps.fleet.models import AirplaneOperationalStatus
+
+        # M-5 + SEC-7: Refuse boarding pass generation for unpaid, disrupted, cancelled, refunded, or grounded flights
         if (
             ticket.booking.status not in (BookingStatus.PAID, BookingStatus.PARTIALLY_CANCELLED)
             or ticket.status not in BOARDING_PASS_ALLOWED_STATUSES
             or ticket.disruption_resolution != DisruptionResolution.NONE
             or ticket.refunded_amount > Decimal("0.00")
             or ticket.flight.status == FlightStatus.CANCELLED
+            or ticket.flight.airplane.operational_status == AirplaneOperationalStatus.GROUNDED
         ):
             return Response(
                 {
                     "detail": (
-                        "Boarding pass PDF is only available for paid, active tickets on non-cancelled flights."
+                        "Boarding pass PDF is only available for paid, active tickets on airworthy, non-cancelled flights."
                     )
                 },
                 status=status.HTTP_400_BAD_REQUEST,

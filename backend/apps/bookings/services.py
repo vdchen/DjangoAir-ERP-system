@@ -84,8 +84,18 @@ def _validate_leg_and_pick_seats(
     hold_token: str | None,
     leg_label: str,
 ) -> tuple[AirplaneSeatConfig, list[str], list[str]]:
+    from apps.fleet.models import AirplaneOperationalStatus
+
     if flight.status != FlightStatus.SCHEDULED:
         raise ValidationError({leg_label: "This flight is not open for booking."})
+    if flight.airplane.operational_status == AirplaneOperationalStatus.GROUNDED:
+        raise ValidationError(
+            {
+                leg_label: (
+                    f"Aircraft {flight.airplane.registration_number} is currently grounded for maintenance."
+                )
+            }
+        )
 
     try:
         seat_config = AirplaneSeatConfig.objects.select_related("seat_type").get(
@@ -379,10 +389,21 @@ def online_check_in(*, ticket_code: str, user: User) -> Ticket:
     except Ticket.DoesNotExist as exc:
         raise ValidationError({"ticket_code": "Ticket not found."}) from exc
 
+    from apps.fleet.models import AirplaneOperationalStatus
+
     if ticket.booking.user_id != user.id:
         raise ValidationError({"ticket_code": "You can only check in your own tickets."})
     if ticket.flight.status == FlightStatus.CANCELLED:
         raise ValidationError({"flight": "Cannot check in for a cancelled flight."})
+    if ticket.flight.airplane.operational_status == AirplaneOperationalStatus.GROUNDED:
+        raise ValidationError(
+            {
+                "flight": (
+                    f"Check-in blocked: aircraft {ticket.flight.airplane.registration_number} "
+                    "is currently grounded for maintenance."
+                )
+            }
+        )
     _assert_ticket_active_for_travel(ticket, action_label="check in")
     if ticket.status != TicketStatus.PAID:
         raise ValidationError(
@@ -415,6 +436,8 @@ def staff_check_in(
     option_ids: list | None = None,
     luggage_fee: Decimal = Decimal("0.00"),
 ) -> Ticket:
+    from apps.fleet.models import AirplaneOperationalStatus
+
     normalized_code = ticket_code.strip().upper()
     booking_id = (
         Ticket.objects.filter(ticket_code=normalized_code)
@@ -429,7 +452,7 @@ def staff_check_in(
     try:
         ticket = (
             Ticket.objects.select_for_update(of=("self",))
-            .select_related("booking", "flight", "passenger", "seat_type")
+            .select_related("booking", "flight__airplane", "passenger", "seat_type")
             .get(ticket_code=normalized_code)
         )
     except Ticket.DoesNotExist as exc:
@@ -437,6 +460,15 @@ def staff_check_in(
 
     if ticket.flight.status == FlightStatus.CANCELLED:
         raise ValidationError({"flight": "Cannot check in for a cancelled flight."})
+    if ticket.flight.airplane.operational_status == AirplaneOperationalStatus.GROUNDED:
+        raise ValidationError(
+            {
+                "flight": (
+                    f"Check-in blocked: aircraft {ticket.flight.airplane.registration_number} "
+                    "is currently grounded for maintenance."
+                )
+            }
+        )
     _assert_ticket_active_for_travel(ticket, action_label="check in")
     if ticket.status not in (TicketStatus.PAID, TicketStatus.CHECKED_IN):
         raise ValidationError(
@@ -612,22 +644,33 @@ def claim_disrupted_ticket_refund(
     def _gross(t: Ticket) -> Decimal:
         return (t.base_fare + t.options_total + t.luggage_fee).quantize(Decimal("0.01"))
 
+    # SEC-6: Count REBOOKED sibling legs as consumed value so they cannot be double-refunded
+    rebooked_siblings = list(
+        Ticket.objects.filter(
+            booking=booking, disruption_resolution=DisruptionResolution.REBOOKED
+        )
+    )
+    has_rebooked_siblings = len(rebooked_siblings) > 0
+    rebooked_gross = sum((_gross(t) for t in rebooked_siblings), Decimal("0.00"))
+
     target_gross = _gross(ticket)
     active_gross = sum((_gross(t) for t in non_cancelled_tickets), Decimal("0.00"))
+    denominator_gross = active_gross + rebooked_gross
+    full_booking_refundable = all_legs_resolved and not has_rebooked_siblings
     proportion = (
         Decimal("1.00")
-        if all_legs_resolved or active_gross <= Decimal("0.00")
-        else (target_gross / active_gross)
+        if full_booking_refundable or denominator_gross <= Decimal("0.00")
+        else (target_gross / denominator_gross)
     )
 
     remaining_cash = get_booking_remaining_refundable_amount(booking)
     if remaining_cash <= Decimal("0.00"):
         leg_refund = (
             booking.total_amount.quantize(Decimal("0.01"))
-            if all_legs_resolved
+            if full_booking_refundable
             else (booking.total_amount * proportion).quantize(Decimal("0.01"))
         )
-    elif all_legs_resolved:
+    elif full_booking_refundable:
         leg_refund = remaining_cash
     else:
         leg_refund = min(
@@ -657,7 +700,7 @@ def claim_disrupted_ticket_refund(
 
     reverse_accrued_miles_for_booking(booking, proportion=proportion)
     if all_legs_resolved:
-        if booking.miles_redeemed > 0:
+        if booking.miles_redeemed > 0 and not has_rebooked_siblings:
             refund_redeemed_miles_for_booking(booking)
         booking.status = BookingStatus.CANCELLED
         booking.save(update_fields=["status"])

@@ -222,6 +222,8 @@ def tool_find_alternative_flights_for_ticket(*, user: User, ticket_code: str) ->
     if not eligible:
         return []
 
+    from apps.fleet.models import AirplaneOperationalStatus
+
     qs = (
         Flight.objects.select_related("origin", "destination", "airplane")
         .prefetch_related("airplane__seat_configs__seat_type")
@@ -231,6 +233,7 @@ def tool_find_alternative_flights_for_ticket(*, user: User, ticket_code: str) ->
             destination_id=ticket.flight.destination_id,
             departure_time__gte=timezone.now(),
         )
+        .exclude(airplane__operational_status=AirplaneOperationalStatus.GROUNDED)
         .exclude(pk=ticket.flight_id)
         .order_by("departure_time")
     )
