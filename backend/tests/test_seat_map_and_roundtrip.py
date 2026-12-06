@@ -287,6 +287,7 @@ def test_round_trip_search_and_multi_leg_booking_with_seat_picks(api_client, fli
             "cardholder_name": "Clara Roundtrip",
         },
         format="json",
+        HTTP_X_BOOKING_ACCESS_TOKEN=rt_booking.data["access_token"],
     )
     assert pay_resp.status_code == 200
     assert all(t["status"] == "PAID" for t in pay_resp.data["booking"]["tickets"])

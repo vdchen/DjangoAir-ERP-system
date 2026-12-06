@@ -236,3 +236,43 @@ def test_webhook_health_ui_clear_and_xss_free_assets():
     assert clear_resp.status_code == 200
     assert clear_resp.get_json()["cleared"] is True
     assert client.get("/mock-webhook/events").get_json()["count"] == 0
+
+
+def test_sec9_webhook_mock_passenger_staff_redaction_and_staging_auth(monkeypatch):
+    received_events.clear()
+    client = app.test_client()
+
+    # 1. "passenger" and "staff" fields are redacted on ingest
+    payload = {
+        "event": "passenger.checked_in",
+        "data": {
+            "flight_number": "DA101",
+            "passenger": "Jane Doe",
+            "staff": "checkin@djangoair.local",
+        },
+    }
+    body = json.dumps(payload).encode("utf-8")
+    resp = client.post(
+        "/mock-webhook/events",
+        data=body,
+        headers=_signed_v2_headers(body, event="passenger.checked_in"),
+    )
+    assert resp.status_code == 200
+    stored = client.get("/mock-webhook/events").get_json()["events"][0]["payload"]["data"]
+    assert stored["passenger"] == "[REDACTED]"
+    assert stored["staff"] == "[REDACTED]"
+
+    # 2. Staging enforces auth gate on GET/DELETE and fails fast on default secrets
+    with pytest.raises(RuntimeError, match="WEBHOOK_DEFAULT_SECRET"):
+        validate_runtime_config(
+            {
+                "APP_ENV": "staging",
+                "WEBHOOK_DEFAULT_SECRET": "djangoair-webhook-dev-secret",
+                "DJANGO_SECRET_KEY": "a" * 40,
+            }
+        )
+    monkeypatch.setenv("APP_ENV", "staging")
+    monkeypatch.setenv("DJANGO_SECRET_KEY", TEST_JWT_SECRET)
+    assert client.get("/mock-webhook/events").status_code == 401
+    assert client.delete("/mock-webhook/events").status_code == 401
+

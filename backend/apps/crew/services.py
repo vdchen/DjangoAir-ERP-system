@@ -70,21 +70,30 @@ def assign_crew_to_flight(
             status_code=int(HTTPStatus.CONFLICT),
         )
 
-    # Aircraft type-rating check for pilots when qualified_models are declared
-    if effective_role in PILOT_ROLES and crew_member.qualified_models:
-        rated_models = {str(m).strip().lower() for m in crew_member.qualified_models}
-        if flight.airplane.model_name.strip().lower() not in rated_models:
+    # SEC-7: Pilots must hold a pilot role AND explicit aircraft type-rating (never allow unrated/cabin crew as Captain)
+    if effective_role in PILOT_ROLES:
+        if crew_member.role not in PILOT_ROLES:
+            raise CrewSchedulingError(
+                f"{crew_member.full_name} ({crew_member.role}) is not qualified for flight deck role {effective_role}.",
+                status_code=int(HTTPStatus.BAD_REQUEST),
+            )
+        rated_models = {str(m).strip().lower() for m in (crew_member.qualified_models or []) if str(m).strip()}
+        if not rated_models or flight.airplane.model_name.strip().lower() not in rated_models:
             raise CrewSchedulingError(
                 f"{crew_member.full_name} is not type-rated for {flight.airplane.model_name}.",
                 status_code=int(HTTPStatus.BAD_REQUEST),
             )
 
-    # Duty-time overlap & minimum 10-hour rest validation across active flights
+    # Duty-time overlap & minimum 10-hour rest validation across scheduled, boarding, and airborne flights
     rest_delta = timedelta(hours=MINIMUM_CREW_REST_HOURS)
     active_assignments = (
         FlightCrewAssignment.objects.filter(
             crew_member=crew_member,
-            flight__status__in=[FlightStatus.SCHEDULED, FlightStatus.BOARDING],
+            flight__status__in=[
+                FlightStatus.SCHEDULED,
+                FlightStatus.BOARDING,
+                FlightStatus.DEPARTED,
+            ],
         )
         .exclude(flight=flight)
         .select_related("flight")

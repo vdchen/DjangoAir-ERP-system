@@ -11,7 +11,7 @@ from .models import Booking, Discount, Passenger, Ticket, TicketOption
 class PassengerInputSerializer(serializers.Serializer):
     first_name = serializers.CharField(max_length=120)
     last_name = serializers.CharField(max_length=120)
-    document_number = serializers.CharField(max_length=64)
+    document_number = serializers.CharField(min_length=2, max_length=64)
     date_of_birth = serializers.DateField(required=False, allow_null=True)
     seat_number = serializers.CharField(max_length=8, required=False, allow_blank=True, allow_null=True)
     return_seat_number = serializers.CharField(

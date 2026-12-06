@@ -27,6 +27,7 @@ from .serializers import (
     PasswordChangeSerializer,
     PasswordResetConfirmSerializer,
     PasswordResetRequestSerializer,
+    RoleSyncedTokenRefreshSerializer,
     StaffCreateSerializer,
     UserSerializer,
 )
@@ -49,9 +50,10 @@ class LoginView(APIView):
 
 
 class ThrottledTokenRefreshView(TokenRefreshView):
-    """Rate-limited JWT refresh endpoint with rotating + blacklisted refresh tokens."""
+    """Rate-limited JWT refresh endpoint with rotating + blacklisted refresh tokens & DB role sync."""
 
     permission_classes = (AllowAny,)  # type: ignore[assignment]
+    serializer_class = RoleSyncedTokenRefreshSerializer
     throttle_scope = "auth"
 
 
@@ -67,6 +69,11 @@ class LogoutView(APIView):
         raw_refresh = serializer.validated_data["refresh"]
         try:
             token = RefreshToken(raw_refresh)
+            if str(token.get("user_id", "")) != str(request.user.id):
+                return Response(
+                    {"detail": "Refresh token does not belong to the authenticated user."},
+                    status=status.HTTP_403_FORBIDDEN,
+                )
             token.blacklist()
         except TokenError:
             return Response(

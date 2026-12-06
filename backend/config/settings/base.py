@@ -149,6 +149,7 @@ REST_FRAMEWORK = {
         "copilot": os.environ.get("THROTTLE_RATE_COPILOT", "60/min"),
         "privacy": os.environ.get("THROTTLE_RATE_PRIVACY", "30/min"),
     },
+    "NUM_PROXIES": int(os.environ.get("DRF_NUM_PROXIES", "1")),
     "DEFAULT_SCHEMA_CLASS": "drf_spectacular.openapi.AutoSchema",
     "EXCEPTION_HANDLER": "apps.integrations.exceptions.domain_exception_handler",
 }

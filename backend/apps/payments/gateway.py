@@ -227,6 +227,9 @@ class StripeGatewayProvider:
         payment_intent_id: str,
         expected_amount: Decimal,
         expected_currency: str = "USD",
+        expected_purpose: str | None = None,
+        expected_booking_reference: str | None = None,
+        expected_user_id: str | None = None,
     ) -> GatewayResult:
         import stripe
 
@@ -306,6 +309,41 @@ class StripeGatewayProvider:
                 failure_reason="Stripe PaymentIntent currency mismatch.",
                 provider="stripe",
             )
+
+        # SEC-1/SEC-3: Enforce PaymentIntent metadata binding whenever metadata is present on Stripe
+        raw_meta = intent.get("metadata")
+        intent_meta = raw_meta if isinstance(raw_meta, dict) else {}
+        if expected_purpose and intent_meta.get("purpose"):
+            if str(intent_meta["purpose"]).strip().upper() != expected_purpose.strip().upper():
+                return GatewayResult(
+                    success=False,
+                    transaction_id=intent_id,
+                    card_last4=last4,
+                    failure_reason="Stripe PaymentIntent purpose mismatch.",
+                    provider="stripe",
+                )
+        if expected_booking_reference and intent_meta.get("booking_reference"):
+            if (
+                str(intent_meta["booking_reference"]).strip().upper()
+                != expected_booking_reference.strip().upper()
+            ):
+                return GatewayResult(
+                    success=False,
+                    transaction_id=intent_id,
+                    card_last4=last4,
+                    failure_reason="Stripe PaymentIntent does not match this booking.",
+                    provider="stripe",
+                )
+        if expected_user_id and intent_meta.get("user_id"):
+            if str(intent_meta["user_id"]).strip() != str(expected_user_id).strip():
+                return GatewayResult(
+                    success=False,
+                    transaction_id=intent_id,
+                    card_last4=last4,
+                    failure_reason="Stripe PaymentIntent does not belong to this user.",
+                    provider="stripe",
+                )
+
         return GatewayResult(
             success=True,
             transaction_id=intent_id,
@@ -332,10 +370,14 @@ class StripeGatewayProvider:
 
         fallback_tx = f"STRIPE-ERR-{secrets.token_hex(5).upper()}"
         if payment_intent_id:
+            meta = metadata or {}
             return self.verify_payment_intent(
                 payment_intent_id=payment_intent_id,
                 expected_amount=amount,
                 expected_currency=currency,
+                expected_purpose=meta.get("purpose"),
+                expected_booking_reference=meta.get("booking_reference"),
+                expected_user_id=meta.get("user_id"),
             )
 
         # PCI-DSS C-5: Never map raw PAN strings to pm_card_visa — require a Stripe pm_* token

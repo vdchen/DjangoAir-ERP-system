@@ -27,10 +27,12 @@ _PII_SENSITIVE_KEYS = frozenset(
         "card_number",
         "cvv",
         "secret",
+        "passenger",
         "passenger_name",
         "first_name",
         "last_name",
         "full_name",
+        "staff",
         "staff_email",
     }
 )
@@ -45,7 +47,7 @@ def validate_runtime_config(env: Mapping[str, str] | None = None) -> None:
     """Fail fast in production when webhook signing or JWT secrets are default/missing."""
     source = env if env is not None else os.environ
     current_env = (source.get("APP_ENV") or APP_ENV).strip().lower()
-    if current_env != "prod":
+    if current_env not in {"prod", "staging"}:
         return
 
     secret = source.get("WEBHOOK_DEFAULT_SECRET", "")
@@ -64,6 +66,7 @@ def validate_runtime_config(env: Mapping[str, str] | None = None) -> None:
 validate_runtime_config()
 
 app = Flask(__name__, static_url_path="/mock-webhook/static")
+app.config["MAX_CONTENT_LENGTH"] = 256 * 1024
 
 _events_lock = Lock()
 received_events: list[dict] = []
@@ -150,10 +153,10 @@ def health():
 
 @app.route("/mock-webhook/events", methods=["GET", "POST", "DELETE"])
 def webhook_events():
-    in_prod = _current_env() == "prod"
+    hardened = _current_env() in ("prod", "staging")
 
     if request.method in ("GET", "DELETE"):
-        if in_prod:
+        if hardened:
             ok, code, err = verify_staff_request()
             if not ok:
                 return jsonify({"error": err}), code

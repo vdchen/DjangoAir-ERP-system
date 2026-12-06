@@ -16,7 +16,9 @@ class MaintenanceActionError(DomainError):
         super().__init__(detail, status_code=status_code)
 
 
-def _sync_airplane_status_from_open_logs(airplane: Airplane) -> str:
+def _sync_airplane_status_from_open_logs(
+    airplane: Airplane, *, preserve_manual_grounding: bool = False
+) -> str:
     """Derive and persist airplane operational_status from active IN_PROGRESS maintenance logs."""
     open_logs = MaintenanceLog.objects.filter(
         airplane=airplane, status=MaintenanceStatus.IN_PROGRESS
@@ -25,6 +27,8 @@ def _sync_airplane_status_from_open_logs(airplane: Airplane) -> str:
         desired = str(AirplaneOperationalStatus.GROUNDED)
     elif open_logs.exists():
         desired = str(AirplaneOperationalStatus.IN_MAINTENANCE)
+    elif preserve_manual_grounding and airplane.operational_status == AirplaneOperationalStatus.GROUNDED:
+        desired = str(AirplaneOperationalStatus.GROUNDED)
     else:
         desired = str(AirplaneOperationalStatus.ACTIVE)
 
@@ -61,7 +65,7 @@ def create_maintenance_log(
         started_at=now,
         completed_at=now if log_status == MaintenanceStatus.COMPLETED else None,
     )
-    new_status = _sync_airplane_status_from_open_logs(airplane)
+    new_status = _sync_airplane_status_from_open_logs(airplane, preserve_manual_grounding=True)
     if new_status == AirplaneOperationalStatus.GROUNDED:
         publish_domain_event(
             "fleet.airplane_grounded",
@@ -125,6 +129,17 @@ def set_airplane_operational_status(*, airplane_id, operational_status: str) -> 
         detail="Airplane not found.",
         pk=airplane_id,
     )
+    # SEC-7: Never allow clearing GROUNDED while an AOG_CRITICAL maintenance log is still open
+    if operational_status != AirplaneOperationalStatus.GROUNDED and MaintenanceLog.objects.filter(
+        airplane=airplane,
+        status=MaintenanceStatus.IN_PROGRESS,
+        severity=MaintenanceSeverity.AOG_CRITICAL,
+    ).exists():
+        raise MaintenanceActionError(
+            f"Cannot change {airplane.registration_number} to {operational_status} while an "
+            "AOG_CRITICAL maintenance log is still IN_PROGRESS.",
+            status_code=int(HTTPStatus.CONFLICT),
+        )
     airplane.operational_status = operational_status
     airplane.save(update_fields=["operational_status"])
     event_name = (

@@ -26,7 +26,7 @@ class UserManager(BaseUserManager["User"]):
     def create_user(self, email: str, password: str | None = None, **extra_fields) -> "User":
         if not email:
             raise ValueError("Users must have an email address.")
-        email = self.normalize_email(email)
+        email = self.normalize_email(email).strip().lower()
         role = extra_fields.get("role", UserRole.CUSTOMER)
         if role in STAFF_ROLE_RANK:
             extra_fields.setdefault("is_staff", True)

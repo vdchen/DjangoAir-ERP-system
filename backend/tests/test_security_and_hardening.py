@@ -130,6 +130,7 @@ def test_email_log_redacts_temporary_guest_password(
                 "cvv": "424",
             },
             format="json",
+            HTTP_X_BOOKING_ACCESS_TOKEN=b_resp.data["access_token"],
         )
     assert pay.status_code == 200
     log = EmailLog.objects.filter(recipient="guest.redact@example.com").first()
