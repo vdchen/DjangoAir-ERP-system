@@ -13,8 +13,8 @@ RUN apt-get update && apt-get upgrade -y --no-install-recommends \
     && rm -rf /var/lib/apt/lists/* \
     && groupadd --system appgroup \
     && useradd --system --gid appgroup --home-dir /app appuser \
-    && mkdir -p /app/staticfiles /tmp/prometheus_multiproc \
-    && chown -R appuser:appgroup /app /tmp/prometheus_multiproc
+    && mkdir -p /app/staticfiles /tmp/prometheus_multiproc /var/lib/celerybeat \
+    && chown -R appuser:appgroup /app /tmp/prometheus_multiproc /var/lib/celerybeat
 
 COPY requirements.txt .
 RUN pip install --no-cache-dir -r requirements.txt

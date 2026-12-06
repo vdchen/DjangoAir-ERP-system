@@ -211,6 +211,11 @@ UNPAID_BOOKING_TTL_MINUTES = int(os.environ.get("UNPAID_BOOKING_TTL_MINUTES", "1
 GDPR_EMAIL_RETENTION_DAYS = int(os.environ.get("GDPR_EMAIL_RETENTION_DAYS", "365"))
 GDPR_IDEMPOTENCY_RETENTION_DAYS = int(os.environ.get("GDPR_IDEMPOTENCY_RETENTION_DAYS", "30"))
 OUTBOX_RETENTION_DAYS = int(os.environ.get("OUTBOX_RETENTION_DAYS", "30"))
+ROLLING_FLIGHT_SCHEDULE_ENABLED = os.environ.get("ROLLING_FLIGHT_SCHEDULE_ENABLED", "1") == "1"
+ROLLING_FLIGHT_HORIZON_DAYS = int(os.environ.get("ROLLING_FLIGHT_HORIZON_DAYS", "14"))
+ROLLING_FLIGHT_SCHEDULE_INTERVAL_SECONDS = float(
+    os.environ.get("ROLLING_FLIGHT_SCHEDULE_INTERVAL_SECONDS", "21600")
+)
 CELERY_BEAT_SCHEDULE = {
     "expire-unpaid-bookings-every-2m": {
         "task": "bookings.expire_unpaid_bookings",
@@ -235,6 +240,10 @@ CELERY_BEAT_SCHEDULE = {
     "retry-pending-stripe-refunds-every-2m": {
         "task": "payments.retry_pending_stripe_refunds",
         "schedule": 120.0,
+    },
+    "maintain-rolling-flight-schedule": {
+        "task": "flights.maintain_rolling_schedule",
+        "schedule": ROLLING_FLIGHT_SCHEDULE_INTERVAL_SECONDS,
     },
 }
 

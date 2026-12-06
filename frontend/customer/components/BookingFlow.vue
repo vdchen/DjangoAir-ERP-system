@@ -20,13 +20,16 @@
       :airports="airports"
       :loading="loading"
       @search="searchFlights"
+      @swap-route="swapRoute"
     />
 
     <!-- STEP 2: Flights, Cabin Classes, Seat Map & Options -->
     <div v-if="step === 2">
       <div class="d-flex justify-content-between align-items-center flex-wrap gap-2 mb-3">
         <h1 class="h4 fw-bold mb-0">
-          Available Flights to <span class="da-route-code">{{ search.destination }}</span> on {{ search.date }}
+          Available Flights
+          <span v-if="search.origin">from <span class="da-route-code">{{ search.origin }}</span> </span>
+          to <span class="da-route-code">{{ search.destination }}</span> on {{ search.date }}
           <span v-if="search.tripType === 'round_trip'" class="badge text-bg-info ms-2">
             Round-Trip (Return {{ search.returnDate }})
           </span>
@@ -320,7 +323,7 @@
               <div class="d-flex justify-content-between align-items-center mb-2">
                 <h2 class="h6 fw-bold mb-0">Payment Gateway</h2>
                 <span class="badge text-bg-light border text-dark">
-                  {{ paymentConfig.provider === "stripe" ? "Stripe Elements (PCI-DSS)" : "Emulated Sandbox" }}
+                  {{ paymentBadgeLabel }}
                 </span>
               </div>
 
@@ -342,6 +345,10 @@
                 <div class="form-text small">
                   Card data is tokenized directly in your browser by Stripe Elements and never sent to DjangoAir servers.
                 </div>
+                <StripeTestCardsHint
+                  :provider="paymentConfig.provider"
+                  :publishable-key="paymentConfig.stripe_publishable_key"
+                />
               </div>
 
               <!-- Emulated Test Gateway (Development / Sandbox only) -->
@@ -416,10 +423,11 @@ import {
 import BookingConfirmation from "./BookingConfirmation.vue";
 import BookingSearchHero from "./BookingSearchHero.vue";
 import SeatMapPicker from "./SeatMapPicker.vue";
+import StripeTestCardsHint from "./StripeTestCardsHint.vue";
 
 export default {
   name: "BookingFlow",
-  components: { BookingSearchHero, BookingConfirmation, SeatMapPicker },
+  components: { BookingSearchHero, BookingConfirmation, SeatMapPicker, StripeTestCardsHint },
   props: {
     api: { type: Object, required: true },
   },
@@ -438,7 +446,7 @@ export default {
       stripeCardElement: null,
       search: {
         tripType: "one_way",
-        origin: "JFK",
+        origin: "",
         destination: "LHR",
         date: defaultTomorrowDate(),
         returnDate: defaultOffsetDate(3),
@@ -474,6 +482,13 @@ export default {
     };
   },
   computed: {
+    paymentBadgeLabel() {
+      if (this.paymentConfig.provider !== "stripe") return "Emulated Sandbox";
+      if ((this.paymentConfig.stripe_publishable_key || "").startsWith("pk_test_")) {
+        return "Stripe Elements (Test Mode)";
+      }
+      return "Stripe Elements (PCI-DSS)";
+    },
     outboundFareSubtotal() {
       if (!this.selectedSeat) return 0;
       return parseFloat(this.selectedSeat.unit_price) * this.search.passengers;
@@ -524,6 +539,14 @@ export default {
       if (this.step > n) return "done";
       return "";
     },
+    swapRoute() {
+      if (!this.search.origin || !this.search.destination || this.search.origin === this.search.destination) {
+        return;
+      }
+      const prevOrigin = this.search.origin;
+      this.search.origin = this.search.destination;
+      this.search.destination = prevOrigin;
+    },
     unmountStripeElement() {
       if (this.stripeCardElement) {
         try {
@@ -557,6 +580,10 @@ export default {
     },
     async searchFlights() {
       this.error = "";
+      if (this.search.origin && this.search.origin === this.search.destination) {
+        this.error = "Origin and destination airports must be different.";
+        return;
+      }
       this.loading = true;
       try {
         const qs = new URLSearchParams({
@@ -564,8 +591,8 @@ export default {
           date: this.search.date,
           passengers: String(this.search.passengers),
         });
+        if (this.search.origin) qs.set("origin", this.search.origin);
         if (this.search.tripType === "round_trip") {
-          if (this.search.origin) qs.set("origin", this.search.origin);
           qs.set("return_date", this.search.returnDate);
         }
         const res = await this.api.request(`/flights/search/?${qs.toString()}`);

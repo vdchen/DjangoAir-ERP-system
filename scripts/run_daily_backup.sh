@@ -11,7 +11,7 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 APP_DIR="$(cd "${SCRIPT_DIR}/.." && pwd)"
 cd "${APP_DIR}"
 
-ENV_FILE="${ENV_FILE:-.env.prod}"
+export ENV_FILE="${ENV_FILE:-.env.prod}"
 if [ ! -f "${ENV_FILE}" ]; then
   echo "[daily-backup] ERROR: ${APP_DIR}/${ENV_FILE} not found." >&2
   exit 1
