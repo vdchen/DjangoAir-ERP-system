@@ -974,6 +974,14 @@ def confirm_rebooking_proposal(*, proposal_id, actor: User) -> RebookingProposal
             "The proposed alternative flight is no longer scheduled.",
             status_code=int(HTTPStatus.BAD_REQUEST),
         )
+    from apps.fleet.models import AirplaneOperationalStatus
+
+    if proposed_flight.airplane.operational_status == AirplaneOperationalStatus.GROUNDED:
+        raise CopilotActionError(
+            f"The proposed alternative flight's aircraft ({proposed_flight.airplane.registration_number}) "
+            "is currently grounded for maintenance.",
+            status_code=int(HTTPStatus.BAD_REQUEST),
+        )
 
     # Re-validate DISRUPTED / PAID eligibility & mutual-exclusion under lock
     eligible, is_involuntary, reason = classify_ticket_rebooking_eligibility(original_ticket)
@@ -1052,7 +1060,8 @@ def confirm_rebooking_proposal(*, proposal_id, actor: User) -> RebookingProposal
         paid_at=timezone.now(),
     )
 
-    finalize_paid_booking(new_booking, payment)
+    # SEC-5: Never re-accrue loyalty miles on a rebooked ticket (prevents infinite $0 miles farming)
+    finalize_paid_booking(new_booking, payment, accrue_miles=False)
 
     # Close original ticket as REBOOKED (permanently prevents claiming a refund or rebooking again)
     original_ticket.status = TicketStatus.CANCELLED

@@ -9,12 +9,13 @@ from rest_framework.permissions import AllowAny, IsAuthenticated
 from rest_framework.response import Response
 from rest_framework.views import APIView
 
+from apps.bookings.models import Booking
 from apps.bookings.pdf import generate_invoice_pdf
 from apps.bookings.serializers import BookingSerializer
 from apps.bookings.tokens import can_access_booking, make_booking_access_token
 from apps.integrations.idempotency import idempotent_endpoint
 
-from .models import Payment
+from .models import Payment, PaymentPurpose
 from .serializers import (
     BalanceTopUpSerializer,
     PaymentChargeInputSerializer,
@@ -30,6 +31,27 @@ from .services import (
 )
 
 INVOICE_PDF_CACHE_TTL = 300
+
+
+def _authorize_booking_payment_request(request, booking_reference: str | None) -> Response | None:
+    """Verify owner, Gate Manager+, or signed guest access_token before creating intents or charging."""
+    ref = (booking_reference or "").strip().upper()
+    if not ref:
+        return None
+    booking = Booking.objects.filter(booking_reference=ref).first()
+    if booking is None:
+        return None
+    if not can_access_booking(request, booking):
+        err_status = (
+            status.HTTP_403_FORBIDDEN
+            if request.user and request.user.is_authenticated
+            else status.HTTP_401_UNAUTHORIZED
+        )
+        return Response(
+            {"detail": "Authentication or valid booking access_token is required."},
+            status=err_status,
+        )
+    return None
 
 
 class PaymentConfigView(APIView):
@@ -57,6 +79,10 @@ class PaymentCreateIntentView(APIView):
         serializer = PaymentIntentCreateSerializer(data=request.data)
         serializer.is_valid(raise_exception=True)
         data = serializer.validated_data
+        if data["purpose"] == PaymentPurpose.BOOKING:
+            denied = _authorize_booking_payment_request(request, data.get("booking_reference"))
+            if denied is not None:
+                return denied
         try:
             payload = create_stripe_payment_intent(
                 booking_reference=data.get("booking_reference") or None,
@@ -81,6 +107,11 @@ class PaymentChargeView(APIView):
         serializer = PaymentChargeInputSerializer(data=request.data)
         serializer.is_valid(raise_exception=True)
         data = serializer.validated_data
+
+        if data["payment_method"] != "BALANCE":
+            denied = _authorize_booking_payment_request(request, data["booking_reference"])
+            if denied is not None:
+                return denied
 
         try:
             result = charge_booking_payment(
@@ -279,6 +310,7 @@ class StripeWebhookView(APIView):
 
     permission_classes = [AllowAny]
     authentication_classes: list = []
+    throttle_classes: list = []
 
     def post(self, request):
         import stripe

@@ -707,6 +707,10 @@ export default {
           this.pendingAccessToken = booking.access_token || "";
         }
 
+        const bookingAccessHeaders = this.pendingAccessToken
+          ? { "X-Booking-Access-Token": this.pendingAccessToken }
+          : {};
+
         let result;
         if (this.paymentConfig.provider === "stripe") {
           if (!this.stripeInstance || !this.stripeCardElement) {
@@ -714,6 +718,7 @@ export default {
           }
           const intent = await this.api.request("/payments/create-intent/", {
             method: "POST",
+            headers: bookingAccessHeaders,
             body: { booking_reference: this.pendingBookingRef },
             idempotencyKey: `${this.paymentIdempotencyKey}-intent`,
           });
@@ -733,6 +738,7 @@ export default {
           }
           result = await this.api.request("/payments/charge/", {
             method: "POST",
+            headers: bookingAccessHeaders,
             body: {
               booking_reference: this.pendingBookingRef,
               payment_method: "CARD",
@@ -744,6 +750,7 @@ export default {
         } else {
           result = await this.api.request("/payments/charge/", {
             method: "POST",
+            headers: bookingAccessHeaders,
             body: {
               booking_reference: this.pendingBookingRef,
               payment_method: "CARD",

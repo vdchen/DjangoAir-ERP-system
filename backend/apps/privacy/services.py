@@ -187,9 +187,12 @@ def export_user_personal_data(user: User) -> tuple[dict, DataSubjectRequest]:
     )
     bookings_export = []
     booking_ids = []
-    contact_emails = {user.email.strip().lower()}
+    booking_refs: set[str] = set()
+    user_email_lower = user.email.strip().lower()
+    contact_emails = {user_email_lower}
     for booking in bookings_qs:
         booking_ids.append(booking.id)
+        booking_refs.add(booking.booking_reference)
         if booking.contact_email:
             contact_emails.add(booking.contact_email.strip().lower())
         tickets_export = [
@@ -235,6 +238,7 @@ def export_user_personal_data(user: User) -> tuple[dict, DataSubjectRequest]:
         {
             "invoice_number": p.invoice_number,
             "transaction_id": p.transaction_id,
+            "purpose": p.purpose,
             "provider": p.provider,
             "amount": str(p.amount),
             "currency": p.currency,
@@ -242,7 +246,7 @@ def export_user_personal_data(user: User) -> tuple[dict, DataSubjectRequest]:
             "card_last4": p.card_last4,
             "paid_at": p.paid_at.isoformat() if p.paid_at else None,
         }
-        for p in Payment.objects.filter(booking_id__in=booking_ids)
+        for p in Payment.objects.filter(Q(booking_id__in=booking_ids) | Q(user=user)).distinct()
     ]
 
     proposals_export = [
@@ -258,9 +262,12 @@ def export_user_personal_data(user: User) -> tuple[dict, DataSubjectRequest]:
         for prop in RebookingProposal.objects.filter(user=user)
     ]
 
-    email_q = Q()
-    for addr in contact_emails:
-        email_q |= Q(recipient__iexact=addr)
+    email_q = _build_scoped_email_log_filter(
+        user=user,
+        primary_email=user_email_lower,
+        alt_emails=contact_emails - {user_email_lower},
+        booking_refs=booking_refs,
+    )
     emails_export = [
         {
             "recipient": e.recipient,
@@ -339,6 +346,42 @@ def export_user_personal_data(user: User) -> tuple[dict, DataSubjectRequest]:
     return bundle, dsar
 
 
+def _build_scoped_email_log_filter(
+    *,
+    user: User,
+    primary_email: str,
+    alt_emails: set[str],
+    booking_refs: set[str],
+) -> Q:
+    """Scope EmailLog queries to the user's own email plus alternate booking emails without cross-user IDOR.
+
+    If an alternate booking contact_email belongs to another registered User account, only EmailLog
+    entries explicitly referencing one of this user's own booking_references are matched (SEC-4).
+    """
+    email_q = Q(recipient__iexact=primary_email)
+    if not alt_emails:
+        return email_q
+
+    other_user_emails = {
+        e.strip().lower()
+        for e in User.objects.filter(email__in=list(alt_emails))
+        .exclude(pk=user.pk)
+        .values_list("email", flat=True)
+    }
+    ref_q = Q()
+    for ref in booking_refs:
+        if ref:
+            ref_q |= Q(subject__icontains=ref) | Q(body_preview__icontains=ref)
+
+    for addr in alt_emails:
+        if addr in other_user_emails:
+            if booking_refs:
+                email_q |= Q(recipient__iexact=addr) & ref_q
+        else:
+            email_q |= Q(recipient__iexact=addr)
+    return email_q
+
+
 @transaction.atomic
 def erase_user_personal_data(*, user: User, confirm_email: str) -> DataSubjectRequest:
     """GDPR Article 17 Right to Erasure via irreversible PII anonymization.
@@ -348,6 +391,8 @@ def erase_user_personal_data(*, user: User, confirm_email: str) -> DataSubjectRe
     ConsentRecord, EmailLog, RebookingProposal, IdempotencyRecord, OutboxEvent,
     and WebhookDelivery.
     """
+    from apps.bookings.models import Ticket
+
     if user.is_superuser or user.is_staff or user.role != UserRole.CUSTOMER:
         raise PrivacyActionError(
             "Staff and superuser accounts cannot be self-erased via the customer GDPR endpoint.",
@@ -363,27 +408,34 @@ def erase_user_personal_data(*, user: User, confirm_email: str) -> DataSubjectRe
     original_email = user.email.strip().lower()
     anon_email = f"deleted-{str(user.id)[:8]}@anonymized.local"
 
-    # Capture all contact emails, booking references, and passenger markers BEFORE scrubbing
+    # Capture high-entropy identifiers (UUID, primary email, booking_refs, ticket_codes) BEFORE scrubbing.
+    # SEC-4: Never use raw document_number or short names as cross-table substring matchers.
     user_bookings = Booking.objects.filter(user=user)
     booking_refs = set(user_bookings.values_list("booking_reference", flat=True))
+    ticket_codes = set(
+        Ticket.objects.filter(booking__user=user).values_list("ticket_code", flat=True)
+    )
     booking_emails = {
         e.strip().lower()
         for e in user_bookings.values_list("contact_email", flat=True)
         if e and e.strip()
     }
-    all_emails = {original_email} | booking_emails
+    alt_emails = booking_emails - {original_email}
     passengers_qs = Passenger.objects.filter(tickets__booking__user=user).distinct()
     passenger_docs = {
         doc.strip().lower()
         for doc in passengers_qs.values_list("document_number", flat=True)
-        if doc and doc.strip()
+        if doc and len(doc.strip()) >= 4
     }
-    pii_markers = {str(user.id).lower()} | all_emails | {r.lower() for r in booking_refs} | passenger_docs
-    pii_needles = all_emails | passenger_docs
-    if user.first_name.strip():
-        pii_needles.add(user.first_name.strip().lower())
-    if user.last_name.strip():
-        pii_needles.add(user.last_name.strip().lower())
+    strict_markers = (
+        {str(user.id).lower(), original_email}
+        | {r.lower() for r in booking_refs if r}
+        | {tc.lower() for tc in ticket_codes if tc}
+    )
+    pii_needles = {original_email} | alt_emails | passenger_docs
+    full_name_clean = f"{user.first_name} {user.last_name}".strip().lower()
+    if len(full_name_clean) >= 4:
+        pii_needles.add(full_name_clean)
 
     # 1. Scrub User identity, revoke JWT refresh tokens & disable authentication
     user.email = anon_email
@@ -416,13 +468,17 @@ def erase_user_personal_data(*, user: User, confirm_email: str) -> DataSubjectRe
         date_of_birth=None,
     )
 
-    # 6. Scrub EmailLog PII for account email AND all distinct booking contact emails
-    email_q = Q()
-    for addr in all_emails:
-        email_q |= Q(recipient__iexact=addr)
+    # 6. Scrub EmailLog PII (strictly scoped so another user's email cannot be wiped via fake contact_email)
+    email_q = _build_scoped_email_log_filter(
+        user=user,
+        primary_email=original_email,
+        alt_emails=alt_emails,
+        booking_refs=booking_refs,
+    )
     emails_scrubbed = EmailLog.objects.filter(email_q).update(
         recipient=anon_email,
         body_preview="[REDACTED_BY_GDPR_ERASURE]",
+        error_message="",
     )
 
     # 7. Scrub RebookingProposal free-text & tool traces
@@ -431,25 +487,32 @@ def erase_user_personal_data(*, user: User, confirm_email: str) -> DataSubjectRe
         tool_trace=[],
     )
 
-    # 8. Scrub IdempotencyRecord cached responses containing this user's PII
-    idempotency_scrubbed = 0
-    for rec in IdempotencyRecord.objects.all().only("id", "response_body"):
-        if _payload_matches_user(rec.response_body, pii_markers):
+    # 8. Scrub IdempotencyRecord: indexed direct update for user scope + chunked strict-marker sweep for anon rows
+    user_actor_scope = f"user:{user.id}"
+    idempotency_scrubbed = IdempotencyRecord.objects.filter(
+        actor_scope=user_actor_scope
+    ).update(response_body={"detail": "[REDACTED_BY_GDPR_ERASURE]"})
+    for rec in (
+        IdempotencyRecord.objects.exclude(actor_scope=user_actor_scope)
+        .only("id", "response_body")
+        .iterator(chunk_size=200)
+    ):
+        if _payload_matches_user(rec.response_body, strict_markers):
             rec.response_body = {"detail": "[REDACTED_BY_GDPR_ERASURE]"}
             rec.save(update_fields=["response_body"])
             idempotency_scrubbed += 1
 
-    # 9. Scrub OutboxEvent & WebhookDelivery payloads referencing this user
+    # 9. Scrub OutboxEvent & WebhookDelivery payloads via chunked iterators & strict high-entropy markers
     outbox_scrubbed = 0
-    for ev in OutboxEvent.objects.all().only("id", "payload"):
-        if _payload_matches_user(ev.payload, pii_markers):
+    for ev in OutboxEvent.objects.all().only("id", "payload").iterator(chunk_size=200):
+        if _payload_matches_user(ev.payload, strict_markers):
             ev.payload = _redact_payload_for_erasure(ev.payload, pii_needles, anon_email)
             ev.save(update_fields=["payload"])
             outbox_scrubbed += 1
 
     deliveries_scrubbed = 0
-    for dlv in WebhookDelivery.objects.all().only("id", "payload"):
-        if _payload_matches_user(dlv.payload, pii_markers):
+    for dlv in WebhookDelivery.objects.all().only("id", "payload").iterator(chunk_size=200):
+        if _payload_matches_user(dlv.payload, strict_markers):
             dlv.payload = _redact_payload_for_erasure(dlv.payload, pii_needles, anon_email)
             dlv.save(update_fields=["payload"])
             deliveries_scrubbed += 1

@@ -36,6 +36,7 @@ def test_c5_payments_config_create_intent_and_raw_card_blocked_in_stripe_mode(
     )
     assert b.status_code == 201
     ref = b.data["booking_reference"]
+    booking_token = b.data["access_token"]
 
     with override_settings(
         PAYMENT_PROVIDER="stripe",
@@ -56,6 +57,7 @@ def test_c5_payments_config_create_intent_and_raw_card_blocked_in_stripe_mode(
                 "cvv": "424",
             },
             format="json",
+            HTTP_X_BOOKING_ACCESS_TOKEN=booking_token,
         )
         assert raw_attempt.status_code == 400
 
@@ -72,6 +74,7 @@ def test_c5_payments_config_create_intent_and_raw_card_blocked_in_stripe_mode(
                 "/api/v1/payments/create-intent/",
                 {"booking_reference": ref},
                 format="json",
+                HTTP_X_BOOKING_ACCESS_TOKEN=booking_token,
             )
         assert intent_resp.status_code == 201
         assert intent_resp.data["payment_intent_id"] == "pi_elements_1"
@@ -96,6 +99,7 @@ def test_c5_payments_config_create_intent_and_raw_card_blocked_in_stripe_mode(
                     "payment_intent_id": "pi_elements_1",
                 },
                 format="json",
+                HTTP_X_BOOKING_ACCESS_TOKEN=booking_token,
             )
         assert charge_ok.status_code == 200
         assert charge_ok.data["booking"]["status"] == BookingStatus.PAID
@@ -104,7 +108,7 @@ def test_c5_payments_config_create_intent_and_raw_card_blocked_in_stripe_mode(
 
 @pytest.mark.django_db
 def test_h4_stripe_webhook_amount_terminal_state_late_cancel_and_topup_ledger(
-    auth_client, users, flight_setup
+    auth_client, users, flight_setup, django_capture_on_commit_callbacks
 ):
     customer = users["customer"]
     cust = auth_client(customer)
@@ -218,7 +222,10 @@ def test_h4_stripe_webhook_amount_terminal_state_late_cancel_and_topup_ledger(
         status=PaymentStatus.PENDING,
     )
     bal_before = CustomerProfile.objects.get(user=customer).balance
-    with patch("apps.payments.tasks.execute_stripe_refund.delay") as mock_rfd_delay:
+    with (
+        patch("apps.payments.tasks.execute_stripe_refund.delay") as mock_rfd_delay,
+        django_capture_on_commit_callbacks(execute=True),
+    ):
         late_res = handle_stripe_webhook_event(
             {
                 "type": "payment_intent.succeeded",
@@ -233,7 +240,7 @@ def test_h4_stripe_webhook_amount_terminal_state_late_cancel_and_topup_ledger(
     assert late_pay.refunds.filter(provider="stripe", amount=Decimal("175.00")).exists()
     # Stripe payments MUST NEVER double-credit cabinet balance
     assert CustomerProfile.objects.get(user=customer).balance == bal_before
-    assert mock_rfd_delay.call_count >= 0
+    mock_rfd_delay.assert_called_once()
 
 
 @pytest.mark.django_db
@@ -271,6 +278,7 @@ def test_c4_guest_checkout_never_injects_password_onto_oauth_user(
                 "cvv": "424",
             },
             format="json",
+            HTTP_X_BOOKING_ACCESS_TOKEN=b.data["access_token"],
         )
     assert p.status_code == 200
     assert p.data["password_setup_emailed"] is False

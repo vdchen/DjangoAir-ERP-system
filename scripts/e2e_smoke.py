@@ -110,7 +110,10 @@ def main():
     code, paid = http_req(
         f"{BASE_URL}/api/v1/payments/charge/",
         method="POST",
-        extra_headers={"Idempotency-Key": f"smoke-pay-{uuid.uuid4().hex}"},
+        extra_headers={
+            "Idempotency-Key": f"smoke-pay-{uuid.uuid4().hex}",
+            "X-Booking-Access-Token": guest_token,
+        },
         body={
             "booking_reference": ref,
             "payment_method": "CARD",

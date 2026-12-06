@@ -56,6 +56,7 @@ def test_idempotency_key_prevents_duplicate_bookings_and_payments(api_client, fl
 
     # 4. Idempotent payment charge prevents double-charging on retry
     ref = r1.data["booking_reference"]
+    booking_token = r1.data["access_token"]
     pay_body = {
         "booking_reference": ref,
         "payment_method": "CARD",
@@ -69,6 +70,7 @@ def test_idempotency_key_prevents_duplicate_bookings_and_payments(api_client, fl
         pay_body,
         format="json",
         HTTP_IDEMPOTENCY_KEY="pay-key-001",
+        HTTP_X_BOOKING_ACCESS_TOKEN=booking_token,
     )
     assert p1.status_code == 200
     assert p1["X-Idempotent-Replayed"] == "false"
@@ -78,6 +80,7 @@ def test_idempotency_key_prevents_duplicate_bookings_and_payments(api_client, fl
         pay_body,
         format="json",
         HTTP_IDEMPOTENCY_KEY="pay-key-001",
+        HTTP_X_BOOKING_ACCESS_TOKEN=booking_token,
     )
     assert p2.status_code == 200
     assert p2["X-Idempotent-Replayed"] == "true"

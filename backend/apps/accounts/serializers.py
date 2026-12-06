@@ -2,6 +2,8 @@ from django.contrib.auth import authenticate
 from django.contrib.auth.password_validation import validate_password
 from django.core.exceptions import ValidationError as DjangoValidationError
 from rest_framework import serializers
+from rest_framework.exceptions import AuthenticationFailed as DRFAuthenticationFailed
+from rest_framework_simplejwt.serializers import TokenRefreshSerializer
 
 from .models import CustomerProfile, User, UserRole
 from .tokens import issue_tokens_for_user
@@ -61,7 +63,8 @@ class LoginSerializer(serializers.Serializer):
     password = serializers.CharField(write_only=True)
 
     def validate(self, attrs: dict) -> dict:
-        user = authenticate(email=attrs["email"], password=attrs["password"])
+        email = attrs["email"].strip().lower()
+        user = authenticate(email=email, password=attrs["password"])
         if not user:
             raise serializers.ValidationError("Invalid email or password.")
         if not user.is_active:
@@ -72,6 +75,38 @@ class LoginSerializer(serializers.Serializer):
             "refresh": str(refresh),
             "user": UserSerializer(user).data,
         }
+
+
+class RoleSyncedTokenRefreshSerializer(TokenRefreshSerializer):
+    """Reload User.role / is_superuser / is_active from PostgreSQL on every JWT refresh rotation (SEC-10)."""
+
+    def validate(self, attrs: dict) -> dict:
+        refresh = self.token_class(attrs["refresh"])
+        user_id = refresh.get("user_id")
+        user = User.objects.filter(pk=user_id, is_active=True).first()
+        if user is None:
+            raise DRFAuthenticationFailed("User account is disabled or no longer exists.")
+
+        # Sync live DB privileges BEFORE SimpleJWT rotates/mints the new access & refresh tokens
+        refresh["role"] = str(user.role)
+        refresh["is_superuser"] = bool(user.is_superuser)
+
+        data: dict = {"access": str(refresh.access_token)}
+        from rest_framework_simplejwt.settings import api_settings
+
+        if api_settings.ROTATE_REFRESH_TOKENS:
+            if api_settings.BLACKLIST_AFTER_ROTATION:
+                try:
+                    refresh.blacklist()
+                except AttributeError:
+                    pass
+            refresh.set_jti()
+            refresh.set_exp()
+            refresh.set_iat()
+            refresh.outstand()
+            data["refresh"] = str(refresh)
+
+        return data
 
 
 class LogoutSerializer(serializers.Serializer):

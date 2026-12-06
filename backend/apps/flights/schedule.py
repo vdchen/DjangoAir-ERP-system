@@ -3,6 +3,7 @@ from datetime import UTC, datetime, timedelta
 from decimal import Decimal
 
 from django.conf import settings
+from django.db import connection, transaction
 from django.utils import timezone
 
 from apps.fleet.models import Airplane, AirplaneOperationalStatus, Airport
@@ -11,6 +12,7 @@ from apps.flights.models import Flight, FlightStatus, Option
 logger = logging.getLogger("djangoair.flights.schedule")
 
 DEFAULT_ROLLING_HORIZON_DAYS = 14
+_ROLLING_SCHEDULE_LOCK_KEY = 4815162342
 
 # Core daily route network shared by initial demo seeding and rolling schedule maintenance:
 # (flight_prefix, origin_code, destination_code, default_aircraft_reg, duration_hours, base_price, gate)
@@ -32,17 +34,20 @@ def _select_airworthy_plane(
     fallback_planes: list[Airplane],
 ) -> Airplane | None:
     preferred = planes_by_reg.get(default_reg)
-    if preferred is not None and preferred.operational_status != AirplaneOperationalStatus.GROUNDED:
+    if preferred is not None and preferred.operational_status == AirplaneOperationalStatus.ACTIVE:
         return preferred
     for candidate in fallback_planes:
         if candidate.operational_status == AirplaneOperationalStatus.ACTIVE:
             return candidate
+    if preferred is not None and preferred.operational_status != AirplaneOperationalStatus.GROUNDED:
+        return preferred
     for candidate in fallback_planes:
         if candidate.operational_status != AirplaneOperationalStatus.GROUNDED:
             return candidate
     return None
 
 
+@transaction.atomic
 def maintain_rolling_flight_schedule(
     *,
     horizon_days: int | None = None,
@@ -50,9 +55,14 @@ def maintain_rolling_flight_schedule(
 ) -> dict[str, int]:
     """Transition past flights to DEPARTED and idempotently populate daily routes across the rolling horizon.
 
-    Deduplicates per route + UTC calendar day (including legacy `DA101-1`..`DA630-5` flights and
-    Supervisor-cancelled flights) so repeated runs never duplicate or resurrect cancelled departures.
+    Acquires a PostgreSQL transaction-scoped advisory lock so concurrent Beat/CLI runs never
+    create duplicate flights, and deduplicates per route + UTC calendar day (including legacy
+    `DA101-1`..`DA630-5` flights and Supervisor-cancelled flights).
     """
+    if connection.vendor == "postgresql":
+        with connection.cursor() as cursor:
+            cursor.execute("SELECT pg_advisory_xact_lock(%s)", [_ROLLING_SCHEDULE_LOCK_KEY])
+
     current_time = now if now is not None else timezone.now()
     effective_horizon = (
         int(horizon_days)

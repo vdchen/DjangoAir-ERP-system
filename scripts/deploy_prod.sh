@@ -135,8 +135,18 @@ echo "==> [3/5] Running single-shot zero-downtime Django migrations..."
 docker compose "${COMPOSE_ARGS[@]}" run --rm --no-deps backend python manage.py migrate --noinput
 
 echo "==> [4/5] Starting backend, Celery, hardened mock services, and TLS Nginx..."
-docker compose "${COMPOSE_ARGS[@]}" up -d --remove-orphans --wait "${APP_SERVICES[@]}"
-docker compose "${COMPOSE_ARGS[@]}" up -d --remove-orphans nginx
+if ! docker compose "${COMPOSE_ARGS[@]}" up -d --remove-orphans --wait "${APP_SERVICES[@]}"; then
+  echo "ERROR: Application services failed to become healthy during rollout." >&2
+  docker compose "${COMPOSE_ARGS[@]}" ps
+  rollback_release
+  exit 1
+fi
+if ! docker compose "${COMPOSE_ARGS[@]}" up -d --remove-orphans nginx; then
+  echo "ERROR: Nginx failed to start during rollout." >&2
+  docker compose "${COMPOSE_ARGS[@]}" ps
+  rollback_release
+  exit 1
+fi
 
 echo "==> [5/5] Verifying live readiness health check..."
 if ! check_readiness; then
