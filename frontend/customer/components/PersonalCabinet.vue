@@ -15,13 +15,12 @@
       :login-form="loginForm"
       :google-config="googleConfig"
       :google-mock="googleMock"
-      v-model:google-id-token="googleIdToken"
       :loading="loading"
       :show-demo-fill="demoCredsEnabled"
       :reset-params="resetParams"
       @login="login"
       @google-mock="loginWithGoogleMock"
-      @google-token="loginWithGoogleToken"
+      @google-credential="loginWithGoogleCredential"
       @fill-demo="fillDemoCustomer"
       @request-reset="requestPasswordReset"
       @confirm-reset="confirmPasswordReset"
@@ -69,6 +68,11 @@
             <div class="fs-3 fw-bold text-primary mb-2">${{ overview.balance }}</div>
             <div v-if="paymentConfig.provider === 'stripe'" class="mb-2">
               <div id="stripe-topup-element" class="form-control form-control-sm py-2 mb-2"></div>
+              <StripeTestCardsHint
+                :provider="paymentConfig.provider"
+                :publishable-key="paymentConfig.stripe_publishable_key"
+                compact
+              />
             </div>
             <div class="input-group input-group-sm">
               <input v-model.number="topUpAmount" type="number" min="10" max="10000" class="form-control" />
@@ -122,16 +126,26 @@
             <p class="small text-muted mb-2">
               Explicitly link Google OAuth2 to your authenticated account (prevents silent pre-hijacking).
             </p>
-            <div class="input-group input-group-sm">
-              <input
-                v-model="googleLinkToken"
-                type="text"
-                class="form-control"
-                placeholder="Google ID token"
-              />
-              <button type="button" class="btn btn-dark" :disabled="loading" @click="linkGoogleAccount">
-                Link Google
+            <div
+              v-if="overview.user.social_providers && overview.user.social_providers.includes('GOOGLE')"
+              class="small text-success fw-semibold"
+            >
+              Your Google account is linked.
+            </div>
+            <div v-else-if="googleConfig.dev_mock_enabled">
+              <button
+                id="google-mock-link-btn"
+                type="button"
+                class="btn btn-dark btn-sm"
+                :disabled="loading"
+                @click="linkGoogleMockAccount"
+              >
+                Link Google Account (Dev Mock)
               </button>
+            </div>
+            <div v-else-if="googleConfig.client_id">
+              <div id="google-gsi-link-btn" ref="googleLinkBtn"></div>
+              <div v-if="googleLinkError" class="small text-muted mt-2">{{ googleLinkError }}</div>
             </div>
           </div>
         </div>
@@ -245,10 +259,12 @@
 <script>
 import { loadStripe } from "@stripe/stripe-js";
 import { formatDateTime, generateIdempotencyKey } from "../../shared/api";
+import { renderGoogleSignInButton } from "../../shared/googleIdentity";
 import CabinetAuthCard from "./CabinetAuthCard.vue";
 import CopilotAssistant from "./CopilotAssistant.vue";
 import LoyaltyCard from "./LoyaltyCard.vue";
 import PrivacyCenter from "./PrivacyCenter.vue";
+import StripeTestCardsHint from "./StripeTestCardsHint.vue";
 
 const DEMO_CREDS_ENABLED =
   typeof __ENABLE_DEMO_CREDS__ !== "undefined" && Boolean(__ENABLE_DEMO_CREDS__);
@@ -258,7 +274,7 @@ const DEMO_CUSTOMER_CREDS = DEMO_CREDS_ENABLED
 
 export default {
   name: "PersonalCabinet",
-  components: { CabinetAuthCard, CopilotAssistant, LoyaltyCard, PrivacyCenter },
+  components: { CabinetAuthCard, CopilotAssistant, LoyaltyCard, PrivacyCenter, StripeTestCardsHint },
   props: {
     api: { type: Object, required: true },
     prefillEmail: { type: String, default: "" },
@@ -297,9 +313,15 @@ export default {
         first_name: "Elena",
         last_name: "Sky",
       },
-      googleIdToken: "",
-      googleLinkToken: "",
+      googleLinkError: "",
     };
+  },
+  watch: {
+    showSecurityPanel(visible) {
+      if (visible) {
+        this.initGoogleLinkButton();
+      }
+    },
   },
   async mounted() {
     try {
@@ -453,14 +475,42 @@ export default {
         this.loading = false;
       }
     },
-    async loginWithGoogleToken() {
-      if (!this.googleIdToken.trim()) return;
+    async initGoogleLinkButton() {
+      if (
+        !this.showSecurityPanel ||
+        !this.overview ||
+        !this.googleConfig?.enabled ||
+        this.googleConfig?.dev_mock_enabled ||
+        !this.googleConfig?.client_id
+      ) {
+        return;
+      }
+      if (this.overview.user?.social_providers?.includes("GOOGLE")) {
+        return;
+      }
+      await this.$nextTick();
+      const target = this.$refs.googleLinkBtn;
+      if (!target) return;
+      this.googleLinkError = "";
+      try {
+        await renderGoogleSignInButton(target, {
+          clientId: this.googleConfig.client_id,
+          text: "continue_with",
+          size: "medium",
+          onCredential: (credential) => this.linkGoogleAccountWithCredential(credential),
+        });
+      } catch {
+        this.googleLinkError = "Google Sign-In could not be loaded (check content blockers).";
+      }
+    },
+    async loginWithGoogleCredential(credential) {
+      if (!credential || !String(credential).trim()) return;
       this.error = "";
       this.loading = true;
       try {
         const res = await this.api.request("/auth/google/", {
           method: "POST",
-          body: { id_token: this.googleIdToken.trim() },
+          body: { id_token: String(credential).trim() },
         });
         this.api.setTokens({ access: res.access, refresh: res.refresh });
         this.success = "Signed in with Google successfully.";
@@ -471,17 +521,39 @@ export default {
         this.loading = false;
       }
     },
-    async linkGoogleAccount() {
-      if (!this.googleLinkToken.trim()) return;
+    async linkGoogleAccountWithCredential(credential) {
+      if (!credential || !String(credential).trim()) return;
       this.error = "";
       this.success = "";
       this.loading = true;
       try {
         await this.api.request("/auth/google/link/", {
           method: "POST",
-          body: { id_token: this.googleLinkToken.trim() },
+          body: { id_token: String(credential).trim() },
         });
-        this.googleLinkToken = "";
+        this.success = "Google account linked successfully.";
+        await this.loadOverview();
+      } catch (err) {
+        this.error = err.message;
+      } finally {
+        this.loading = false;
+      }
+    },
+    async linkGoogleMockAccount() {
+      if (!this.overview?.user?.email) return;
+      this.error = "";
+      this.success = "";
+      this.loading = true;
+      try {
+        await this.api.request("/auth/google/link/", {
+          method: "POST",
+          body: {
+            dev_mock: true,
+            email: this.overview.user.email,
+            first_name: this.overview.user.first_name || "",
+            last_name: this.overview.user.last_name || "",
+          },
+        });
         this.success = "Google account linked successfully.";
         await this.loadOverview();
       } catch (err) {
