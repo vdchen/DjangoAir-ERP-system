@@ -72,7 +72,8 @@ Set these required values in `/opt/djangoair/.env.prod`:
   - `STRIPE_WEBHOOK_SECRET=whsec_...` (endpoint: `https://djangoair-erp.duckdns.org/api/v1/payments/webhooks/stripe/`, events: `payment_intent.succeeded`, `payment_intent.payment_failed`)
 - **Admin-Gated Self-Hosted Swagger UI**: `ENABLE_API_DOCS=1`, `API_DOCS_REQUIRE_ADMIN=1`
 - **Transactional SMTP**: `EMAIL_HOST`, `EMAIL_PORT=587`, `EMAIL_USE_TLS=1`, `EMAIL_HOST_USER`, `EMAIL_HOST_PASSWORD`, `DEFAULT_FROM_EMAIL`
-- **Google OAuth2**: `GOOGLE_OAUTH_CLIENT_ID`, `GOOGLE_OAUTH_CLIENT_SECRET`
+- **Google OAuth2 (One-Click GIS)**: `GOOGLE_OAUTH_CLIENT_ID` (add `https://djangoair-erp.duckdns.org` to **Authorized JavaScript origins** in Google Cloud Console → OAuth 2.0 Client ID)
+- **Rolling Flight Schedule (Celery Beat)**: `ROLLING_FLIGHT_SCHEDULE_ENABLED=1`, `ROLLING_FLIGHT_HORIZON_DAYS=14` (automatically marks past flights `DEPARTED` and keeps daily departures populated 14 days ahead; run `python manage.py maintain_flight_schedule` anytime for an immediate top-up)
 - **AI Copilot**: `AI_COPILOT_PROVIDER=gemini` (or `openai`) + `GEMINI_API_KEY` (or `OPENAI_API_KEY`)
 - **Optional Offsite S3 Backups**: `BACKUP_S3_URI=s3://<your-bucket>/djangoair-backups` (uses instance IAM role or `AWS_*` env vars with AES-256 SSE)
 - **Optional Internal Webhook Mock Whitelist**: `WEBHOOK_ALLOWED_INTERNAL_URLS=http://webhook_mock:5002/mock-webhook/events` (only if you want prod SSRF guard to allow delivering to the internal showcase webhook monitor)

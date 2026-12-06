@@ -69,6 +69,18 @@
                 </button>
               </div>
             </div>
+            <div v-else id="staff-authorized-notice" class="border-top pt-3 small text-muted">
+              <div class="fw-semibold text-dark mb-1">Authorized Operations Personnel Only</div>
+              <p class="mb-0">
+                Live staff credentials are kept private to protect active airport operations.
+                For local evaluation, run the Docker Compose stack documented in the project
+                <a
+                  href="https://github.com/vdchen/DjangoAir-ERP-system#dev-only-seeded-demo-credentials--emulated-test-cards"
+                  target="_blank"
+                  rel="noopener"
+                >README</a>, or contact the system administrator for a guided walkthrough.
+              </p>
+            </div>
           </div>
         </div>
       </div>
