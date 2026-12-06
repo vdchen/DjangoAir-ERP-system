@@ -9,29 +9,41 @@
         </p>
 
         <form class="da-search-shell p-4 text-dark" @submit.prevent="$emit('search')">
-          <div class="btn-group mb-3" role="group" aria-label="Trip type">
+          <div class="d-flex justify-content-between align-items-center flex-wrap gap-2 mb-3">
+            <div class="btn-group" role="group" aria-label="Trip type">
+              <button
+                id="trip-type-oneway"
+                type="button"
+                class="btn btn-sm"
+                :class="search.tripType === 'one_way' ? 'btn-primary fw-semibold' : 'btn-outline-primary'"
+                @click="search.tripType = 'one_way'"
+              >
+                One-Way
+              </button>
+              <button
+                id="trip-type-roundtrip"
+                type="button"
+                class="btn btn-sm"
+                :class="search.tripType === 'round_trip' ? 'btn-primary fw-semibold' : 'btn-outline-primary'"
+                @click="search.tripType = 'round_trip'"
+              >
+                Round-Trip
+              </button>
+            </div>
             <button
-              id="trip-type-oneway"
+              id="swap-airports-btn"
               type="button"
-              class="btn btn-sm"
-              :class="search.tripType === 'one_way' ? 'btn-primary fw-semibold' : 'btn-outline-primary'"
-              @click="search.tripType = 'one_way'"
+              class="btn btn-outline-secondary btn-sm"
+              :disabled="!search.origin || !search.destination || search.origin === search.destination"
+              title="Swap origin and destination"
+              @click="$emit('swap-route')"
             >
-              One-Way
-            </button>
-            <button
-              id="trip-type-roundtrip"
-              type="button"
-              class="btn btn-sm"
-              :class="search.tripType === 'round_trip' ? 'btn-primary fw-semibold' : 'btn-outline-primary'"
-              @click="search.tripType = 'round_trip'"
-            >
-              Round-Trip
+              &#8644; Swap Origin &amp; Destination
             </button>
           </div>
 
           <div class="row g-3 align-items-end">
-            <div v-if="search.tripType === 'round_trip'" class="col-md-3">
+            <div class="col-md-3">
               <label for="search-origin" class="form-label fw-semibold small text-uppercase text-muted">Origin</label>
               <select
                 id="search-origin"
@@ -44,7 +56,7 @@
                 </option>
               </select>
             </div>
-            <div :class="search.tripType === 'round_trip' ? 'col-md-3' : 'col-md-5'">
+            <div :class="search.tripType === 'round_trip' ? 'col-md-3' : 'col-md-4'">
               <label for="search-destination" class="form-label fw-semibold small text-uppercase text-muted">Destination</label>
               <select
                 id="search-destination"
@@ -58,7 +70,7 @@
                 </option>
               </select>
             </div>
-            <div :class="search.tripType === 'round_trip' ? 'col-md-2' : 'col-md-4'">
+            <div :class="search.tripType === 'round_trip' ? 'col-md-2' : 'col-md-3'">
               <label for="search-date" class="form-label fw-semibold small text-uppercase text-muted">Departure Date</label>
               <input
                 id="search-date"
@@ -79,7 +91,7 @@
                 required
               />
             </div>
-            <div :class="search.tripType === 'round_trip' ? 'col-md-2' : 'col-md-3'">
+            <div class="col-md-2">
               <label for="search-passengers" class="form-label fw-semibold small text-uppercase text-muted">Passengers</label>
               <input
                 id="search-passengers"
@@ -95,7 +107,7 @@
 
           <div class="d-flex justify-content-between align-items-center mt-4 flex-wrap gap-2">
             <small class="text-muted">
-              Seeded daily departures run for the next 5 days — try <span class="da-route-code">JFK &harr; LHR</span> or <span class="da-route-code">JFK &harr; CDG</span>.
+              Daily departures operate across the next 14 days — try <span class="da-route-code">JFK &harr; LHR</span>, <span class="da-route-code">JFK &harr; CDG</span>, or <span class="da-route-code">LHR &harr; BER</span>.
             </small>
             <button id="search-submit-btn" type="submit" class="btn da-btn-primary btn-lg px-4" :disabled="loading">
               {{ loading ? "Searching..." : "Find Flights" }}
@@ -115,6 +127,6 @@ export default {
     airports: { type: Array, default: () => [] },
     loading: { type: Boolean, default: false },
   },
-  emits: ["search"],
+  emits: ["search", "swap-route"],
 };
 </script>
